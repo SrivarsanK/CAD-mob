@@ -15,6 +15,7 @@ coverage/
 out/
 build/
 dist/
+*.tsbuildinfo
 
 # Environment
 .env
