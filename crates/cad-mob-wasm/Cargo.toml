@@ -1,0 +1,15 @@
+[package]
+name = "cad-mob-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WebAssembly (wasm32-unknown-unknown) batched buffer bridge for cad-mob-core."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cad-mob-core = { path = "../cad-mob-core" }
+serde.workspace = true
+serde_json.workspace = true

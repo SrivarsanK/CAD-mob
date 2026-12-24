@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+reviews:
+  profile: "assertive"
+  high_level_summary: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    # Deleted legacy clutter & stub directories (0 active files live here)
+    - "!.claude/**"
+    - "!.kiro/**"
+    - "!.windsurf/**"
+    - "!skills/**"
+    - "!design-md/**"
+    - "!.planning/**"
+    - "!api/**"
+    - "!server/**"
+    - "!infra/**"
+    - "!src/lib/agent-move/**"
+    - "!src/lib/causal/**"
+    - "!src/lib/core/**"
+    - "!src/lib/prodiff/**"
+    - "!src/lib/data/**"
+    - "!src/components/ui/**"
+    - "!src/components/content/**"
+    - "!src/components/3d/**"
+    - "!src/components/v2/**"
+    # Generated/binary/sample/lock files
+    - "!public/samples/**"
+    - "!public/wasm/**"
+    - "!package-lock.json"
+    - "!Cargo.lock"

@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust Core & WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build wasm32 release binary
+        run: cargo build -p cad-mob-wasm --target wasm32-unknown-unknown --release
+
+      - name: Copy and upload WASM artifact
+        run: node scripts/copy-wasm.mjs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cad-mob-wasm
+          path: public/wasm/cad_mob_wasm.wasm
+          retention-days: 1
+
+  web:
+    name: Frontend Typecheck, Lint, Vitest & Build
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cad-mob-wasm
+          path: public/wasm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit & WASM integration tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build

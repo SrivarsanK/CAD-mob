@@ -1,0 +1,14 @@
+[package]
+name = "cad-mob-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local-first urban mobility trajectory analytics, H3 OD matrices, corridor flow, and deterministic zone-closure detour impact engine."
+
+[dependencies]
+csv.workspace = true
+h3o.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

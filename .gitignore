@@ -3,6 +3,10 @@ node_modules/
 .pnp
 .pnp.js
 
+# Rust / Cargo
+/target/
+crates/*/target/
+
 # Testing
 coverage/
 
@@ -10,45 +14,30 @@ coverage/
 .next/
 out/
 build/
+dist/
+*.tsbuildinfo
 
-# Python / Models
-__pycache__/
-*.py[cod]
-*$py.class
-.venv
-venv/
-ENV/
-env/
+# Environment
 .env
 .env.local
 .env.development.local
 .env.test.local
 .env.production.local
 
-# Docker
-.docker/
-
-# Data & Large Files
+# Large raw local datasets (bundled open benchmark samples under public/samples/ ARE tracked)
 data/
 raw_data/
 *.csv
+!public/samples/*.csv
 *.geojson
+!public/samples/*.geojson
 *.h5
 *.pth
 *.ckpt
 *.weights
 osm_data/
 
-# OS Files
+# OS & Logs
 .DS_Store
 Thumbs.db
-
-# Misc
-.planning/
-.agents/
-.next/
-.venv/
-node_modules/
-.DS_Store
-dist/
 *.log
