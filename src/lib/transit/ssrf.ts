@@ -1,3 +1,7 @@
+import { lookup } from "node:dns/promises";
+import https from "node:https";
+import net from "node:net";
+
 const BLOCKED_HOSTNAMES = new Set([
   "localhost",
   "localhost.localdomain",
@@ -5,7 +9,21 @@ const BLOCKED_HOSTNAMES = new Set([
   "metadata.goog",
 ]);
 
-function isPrivateOrReservedIpv4(host: string): boolean {
+export class SsrfBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SsrfBlockedError";
+  }
+}
+
+export class PayloadTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+export function isPrivateOrReservedIpv4(host: string): boolean {
   const parts = host.split(".");
   if (parts.length !== 4) return false;
   const nums = parts.map((p) => Number(p));
@@ -17,23 +35,57 @@ function isPrivateOrReservedIpv4(host: string): boolean {
   if (a === 169 && b === 254) return true; // link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0) return true; // IETF protocol / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmark range
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
   if (a >= 224) return true; // multicast/reserved
   return false;
 }
 
-function isPrivateOrReservedIpv6(host: string): boolean {
-  const normalized = host.replace(/^\[|\]$/g, "").toLowerCase();
+export function isPrivateOrReservedIpv6(host: string): boolean {
+  const normalized = host.replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
   if (!normalized.includes(":")) return false;
-  if (normalized === "::1" || normalized === "::") return true;
-  if (normalized.startsWith("fe80:") || normalized.startsWith("fc") || normalized.startsWith("fd")) {
+  if (
+    normalized === "::1" ||
+    normalized === "::" ||
+    normalized === "0:0:0:0:0:0:0:1" ||
+    normalized === "0:0:0:0:0:0:0:0"
+  ) {
+    return true;
+  }
+  // Full fe80::/10 link-local, fc00::/7 ULA, ff00::/8 multicast, 100::/64 discard,
+  // 2001:db8::/32 documentation, and 64:ff9b::/96 NAT64 well-known prefix
+  if (
+    /^fe[89ab][0-9a-f]:/.test(normalized) ||
+    /^f[cd][0-9a-f]{2}:/.test(normalized) ||
+    /^ff[0-9a-f]{2}:/.test(normalized) ||
+    normalized.startsWith("100::") ||
+    normalized.startsWith("2001:db8:") ||
+    normalized.startsWith("64:ff9b:")
+  ) {
     return true;
   }
   if (normalized.startsWith("::ffff:")) {
     const v4 = normalized.slice("::ffff:".length);
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      const lo = parseInt(hex[2], 16);
+      return isPrivateOrReservedIpv4(
+        [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join("."),
+      );
+    }
     return isPrivateOrReservedIpv4(v4);
   }
   return false;
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.replace(/^\[|\]$/g, "");
+  const version = net.isIP(clean);
+  if (version === 4) return isPrivateOrReservedIpv4(clean);
+  if (version === 6) return isPrivateOrReservedIpv6(clean);
+  return true; // Fail closed for unparseable IP strings
 }
 
 export type UrlValidationResult =
@@ -74,10 +126,128 @@ export function validatePublicFeedUrl(raw: string): UrlValidationResult {
     return { ok: false, reason: "Private, loopback, or metadata IP addresses are blocked." };
   }
 
-  // Block bare numeric/octal/hex IP encodings (e.g. http://2130706433 or 0x7f000001)
   if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) {
     return { ok: false, reason: "Numeric IP literal encodings are blocked." };
   }
 
   return { ok: true, url: parsed };
+}
+
+/**
+ * Resolves the target hostname, validates EVERY resolved address is public,
+ * and pins the TLS/HTTPS connection directly to the validated IP (preventing DNS rebinding),
+ * while streaming the response body with a strict incremental byte cap and timeout.
+ */
+export async function fetchPinnedPublicHttps(
+  url: URL,
+  options: { maxBytes: number; timeoutMs: number },
+): Promise<Uint8Array> {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  let pinnedAddress: string;
+  let pinnedFamily: 4 | 6;
+
+  const literalVersion = net.isIP(host);
+  if (literalVersion === 4 || literalVersion === 6) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new SsrfBlockedError("Private, loopback, or reserved IP addresses are blocked.");
+    }
+    pinnedAddress = host;
+    pinnedFamily = literalVersion;
+  } else {
+    const records = await lookup(host, { all: true, verbatim: true });
+    if (records.length === 0) {
+      throw new Error("Upstream hostname did not resolve.");
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        throw new SsrfBlockedError("Hostname resolved to a private or reserved IP address.");
+      }
+    }
+    pinnedAddress = records[0].address;
+    pinnedFamily = records[0].family === 6 ? 6 : 4;
+  }
+
+  return new Promise<Uint8Array>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (err: Error | null, data?: Uint8Array) => {
+      if (settled) return;
+      settled = true;
+      if (err) rejectPromise(err);
+      else resolvePromise(data ?? new Uint8Array());
+    };
+
+    const req = https.request(
+      {
+        protocol: "https:",
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : 443,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        servername: literalVersion === 0 ? host : undefined,
+        rejectUnauthorized: true,
+        headers: {
+          Host: url.host,
+          Accept: "application/x-protobuf, application/octet-stream",
+          "User-Agent": "CAD-Mob/1.0",
+        },
+        lookup: (_hostname, _opts, cb) => {
+          cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.destroy();
+          req.destroy();
+          finish(new SsrfBlockedError("Redirects are disabled for GTFS-RT proxy requests."));
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.destroy();
+          req.destroy();
+          finish(new Error(`Upstream HTTP ${status}`));
+          return;
+        }
+
+        const contentLengthHeader = res.headers["content-length"];
+        if (contentLengthHeader) {
+          const declared = Number(contentLengthHeader);
+          if (Number.isFinite(declared) && declared > options.maxBytes) {
+            res.destroy();
+            req.destroy();
+            finish(new PayloadTooLargeError("Upstream GTFS-RT feed exceeds 5 MiB safety limit."));
+            return;
+          }
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > options.maxBytes) {
+            res.destroy();
+            req.destroy();
+            finish(new PayloadTooLargeError("Upstream GTFS-RT feed exceeds 5 MiB safety limit."));
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        res.on("end", () => {
+          if (settled) return;
+          const combined = Buffer.concat(chunks, total);
+          finish(null, new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength));
+        });
+
+        res.on("error", (err) => finish(err));
+      },
+    );
+
+    req.setTimeout(options.timeoutMs, () => {
+      req.destroy(new Error("Upstream GTFS-RT request timed out."));
+    });
+    req.on("error", (err) => finish(err));
+    req.end();
+  });
 }

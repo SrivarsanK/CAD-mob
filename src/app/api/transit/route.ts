@@ -3,16 +3,21 @@ import { resolve } from "node:path";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { OFFLINE_GTFS_RT_SNAPSHOT, PUBLIC_GTFS_RT_PRESETS } from "@/lib/transit/feeds";
-import { validatePublicFeedUrl } from "@/lib/transit/ssrf";
+import {
+  fetchPinnedPublicHttps,
+  PayloadTooLargeError,
+  SsrfBlockedError,
+  validatePublicFeedUrl,
+} from "@/lib/transit/ssrf";
 import { decodeGtfsRtWasm } from "@/lib/wasm/client";
+
+const MAX_FEED_BYTES = 5 * 1024 * 1024; // 5 MiB safety cap
+const FETCH_TIMEOUT_MS = 8_000;
 
 const QuerySchema = z.object({
   preset: z.string().trim().min(1).max(64).optional(),
   url: z.string().trim().min(1).max(512).optional(),
 });
-
-const MAX_FEED_BYTES = 5 * 1024 * 1024; // 5 MiB safety cap
-const FETCH_TIMEOUT_MS = 8_000;
 
 let cachedWasmBytes: Uint8Array | null = null;
 
@@ -39,8 +44,9 @@ export async function GET(request: Request) {
   }
   const { preset: presetId, url: customUrl } = parsedQuery.data;
 
-  let targetUrl: string;
+  let targetUrl: URL;
   let sourceName: string;
+  const isCustom = Boolean(customUrl);
 
   if (customUrl) {
     const validation = validatePublicFeedUrl(customUrl);
@@ -50,57 +56,30 @@ export async function GET(request: Request) {
         { status: 400 },
       );
     }
-    targetUrl = validation.url.toString();
+    targetUrl = validation.url;
     sourceName = validation.url.hostname;
   } else {
     const preset =
       PUBLIC_GTFS_RT_PRESETS.find((p) => p.id === presetId) ?? PUBLIC_GTFS_RT_PRESETS[0];
-    targetUrl = preset.url;
+    targetUrl = new URL(preset.url);
     sourceName = preset.name;
   }
 
   try {
-    const response = await fetch(targetUrl, {
-      redirect: "error",
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: {
-        Accept: "application/x-protobuf, application/octet-stream",
-      },
-      next: { revalidate: 30 },
+    const payload = await fetchPinnedPublicHttps(targetUrl, {
+      maxBytes: MAX_FEED_BYTES,
+      timeoutMs: FETCH_TIMEOUT_MS,
     });
 
-    if (!response.ok) {
-      throw new Error(`Upstream HTTP ${response.status}`);
-    }
-
-    const contentLength = response.headers.get("content-length");
-    if (contentLength && Number(contentLength) > MAX_FEED_BYTES) {
-      return NextResponse.json(
-        { status: "error", error: "Upstream GTFS-RT feed exceeds 5 MiB safety limit." },
-        { status: 413 },
-      );
-    }
-
-    const arrayBuf = await response.arrayBuffer();
-    if (arrayBuf.byteLength > MAX_FEED_BYTES) {
-      return NextResponse.json(
-        { status: "error", error: "Upstream GTFS-RT feed exceeds 5 MiB safety limit." },
-        { status: 413 },
-      );
-    }
-
     const wasmBytes = await getServerWasmBytes();
-    const { data: feed, elapsedMs } = await decodeGtfsRtWasm(
-      new Uint8Array(arrayBuf),
-      wasmBytes,
-    );
+    const { data: feed, elapsedMs } = await decodeGtfsRtWasm(payload, wasmBytes);
 
     return NextResponse.json({
       status: "live",
       source: sourceName,
-      feedUrl: targetUrl,
+      feedUrl: targetUrl.toString(),
       decodeMs: elapsedMs,
-      bytes: arrayBuf.byteLength,
+      bytes: payload.byteLength,
       fetchedAt: new Date().toISOString(),
       data: {
         version: feed.version,
@@ -111,11 +90,33 @@ export async function GET(request: Request) {
         tripUpdates: feed.trip_updates.slice(0, 100),
       },
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof SsrfBlockedError) {
+      return NextResponse.json(
+        { status: "error", error: err.message },
+        { status: 400 },
+      );
+    }
+    if (err instanceof PayloadTooLargeError) {
+      return NextResponse.json(
+        { status: "error", error: err.message },
+        { status: 413 },
+      );
+    }
+    if (isCustom) {
+      return NextResponse.json(
+        {
+          status: "error",
+          error: "Could not fetch or decode a valid GTFS-Realtime protobuf from that HTTPS URL.",
+        },
+        { status: 502 },
+      );
+    }
+
     return NextResponse.json({
       status: "offline_snapshot",
       source: `${sourceName} (Offline Sample Snapshot)`,
-      feedUrl: targetUrl,
+      feedUrl: targetUrl.toString(),
       decodeMs: 0,
       bytes: 0,
       fetchedAt: new Date().toISOString(),

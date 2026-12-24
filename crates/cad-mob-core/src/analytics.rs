@@ -69,6 +69,7 @@ pub(crate) fn clean_trajectories(
         let mut cells: Vec<CellIndex> = Vec::with_capacity(traj.points.len());
         let mut segment_speeds_kmh: Vec<f64> = Vec::new();
         let mut total_meters = 0.0;
+        let mut last_timed_point: Option<TrajectoryPoint> = None;
 
         for &pt in &traj.points {
             if !is_valid_coord(pt.lat, pt.lon) {
@@ -80,22 +81,41 @@ pub(crate) fn clean_trajectories(
                 continue;
             };
 
-            if let Some(&prev) = kept.last() {
-                let seg_meters = haversine_meters(prev.lat, prev.lon, pt.lat, pt.lon);
-                if let (Some(prev_t), Some(curr_t)) = (prev.timestamp_secs, pt.timestamp_secs) {
-                    if curr_t <= prev_t {
-                        stats.dropped_duplicate_timestamps += 1;
-                        continue;
-                    }
-                    let dt_secs = (curr_t - prev_t) as f64;
+            let mut checked_speed_kmh: Option<f64> = None;
+            if let Some(curr_t) = pt.timestamp_secs
+                && let Some(prev_timed) = last_timed_point
+                && let Some(prev_t) = prev_timed.timestamp_secs
+            {
+                let Some(dt_i64) = curr_t.checked_sub(prev_t) else {
+                    stats.dropped_duplicate_timestamps += 1;
+                    continue;
+                };
+                if dt_i64 <= 0 {
+                    stats.dropped_duplicate_timestamps += 1;
+                    continue;
+                }
+                let dt_secs = dt_i64 as f64;
+                if let Some(&prev) = kept.last()
+                    && prev.timestamp_secs == Some(prev_t)
+                {
+                    let seg_meters = haversine_meters(prev.lat, prev.lon, pt.lat, pt.lon);
                     let speed_kmh = (seg_meters / 1_000.0) / (dt_secs / 3_600.0);
-                    if speed_kmh > config.max_speed_kmh {
+                    if !speed_kmh.is_finite() || speed_kmh > config.max_speed_kmh {
                         stats.dropped_speed_outliers += 1;
                         continue;
                     }
-                    segment_speeds_kmh.push(speed_kmh);
+                    checked_speed_kmh = Some(speed_kmh);
                 }
-                total_meters += seg_meters;
+            }
+
+            if let Some(&prev) = kept.last() {
+                total_meters += haversine_meters(prev.lat, prev.lon, pt.lat, pt.lon);
+            }
+            if let Some(spd) = checked_speed_kmh {
+                segment_speeds_kmh.push(spd);
+            }
+            if pt.timestamp_secs.is_some() {
+                last_timed_point = Some(pt);
             }
 
             kept.push(pt);
@@ -111,11 +131,10 @@ pub(crate) fn clean_trajectories(
         stats.valid_points += kept.len();
 
         let distance_km = total_meters / 1_000.0;
-        let duration_secs = match (
-            kept.first().and_then(|p| p.timestamp_secs),
-            kept.last().and_then(|p| p.timestamp_secs),
-        ) {
-            (Some(t0), Some(t1)) if t1 > t0 => Some((t1 - t0) as f64),
+        let first_ts = kept.iter().find_map(|p| p.timestamp_secs);
+        let last_ts = kept.iter().rev().find_map(|p| p.timestamp_secs);
+        let duration_secs = match (first_ts, last_ts) {
+            (Some(t0), Some(t1)) => t1.checked_sub(t0).filter(|&dt| dt > 0).map(|dt| dt as f64),
             _ => None,
         };
         let mean_speed_kmh = duration_secs.map(|d| distance_km / (d / 3_600.0));
@@ -229,21 +248,23 @@ pub(crate) fn analyze_cleaned(
             let p0 = trip.points[idx - 1];
             let p1 = trip.points[idx];
             if let (Some(t0), Some(t1)) = (p0.timestamp_secs, p1.timestamp_secs)
-                && t1 > t0
+                && let Some(dt) = t1.checked_sub(t0)
+                && dt > 0
             {
                 let km = haversine_meters(p0.lat, p0.lon, p1.lat, p1.lon) / 1_000.0;
-                let kmh = km / ((t1 - t0) as f64 / 3_600.0);
-                entry.2 += kmh;
-                entry.3 += 1;
+                let kmh = km / (dt as f64 / 3_600.0);
+                if kmh.is_finite() {
+                    entry.2 += kmh;
+                    entry.3 += 1;
+                }
             }
         }
 
         // Stay-point detection (Zheng et al. sliding dwell window)
         let trip_stays = detect_stay_points(trip, config);
         for stay in trip_stays {
-            if let Ok(cell) = stay.cell_id.parse::<CellIndex>()
-                && let Some(entry) = cell_acc.get_mut(&cell)
-            {
+            if let Ok(cell) = stay.cell_id.parse::<CellIndex>() {
+                let entry = cell_acc.entry(cell).or_insert((0, 0, 0, 0.0));
                 entry.2 += 1;
                 entry.3 += stay.duration_secs as f64;
             }
@@ -383,6 +404,7 @@ fn detect_stay_points(trip: &CleanedTrip, config: &AnalysisConfig) -> Vec<StayPo
         return Vec::new();
     }
 
+    let last_trip_ts = pts.iter().rev().find_map(|p| p.timestamp_secs);
     let mut stays = Vec::new();
     let mut i = 0;
     while i < n {
@@ -390,6 +412,14 @@ fn detect_stay_points(trip: &CleanedTrip, config: &AnalysisConfig) -> Vec<StayPo
             i += 1;
             continue;
         };
+
+        if let Some(t_last) = last_trip_ts
+            && t_last
+                .checked_sub(t_start)
+                .is_none_or(|rem| rem < config.stay_min_duration_secs)
+        {
+            break;
+        }
 
         let mut j = i + 1;
         while j < n {
@@ -404,9 +434,16 @@ fn detect_stay_points(trip: &CleanedTrip, config: &AnalysisConfig) -> Vec<StayPo
         }
 
         let end_idx = j - 1;
-        if end_idx > i
-            && let Some(t_end) = pts[end_idx].timestamp_secs
-            && t_end - t_start >= config.stay_min_duration_secs
+        let dwell_secs = if end_idx > i {
+            pts[end_idx]
+                .timestamp_secs
+                .and_then(|t_end| t_end.checked_sub(t_start))
+        } else {
+            None
+        };
+
+        if let Some(duration_secs) = dwell_secs
+            && duration_secs >= config.stay_min_duration_secs
         {
             let slice = &pts[i..=end_idx];
             let count = slice.len();
@@ -427,10 +464,12 @@ fn detect_stay_points(trip: &CleanedTrip, config: &AnalysisConfig) -> Vec<StayPo
                 lat: mean_lat,
                 lon: mean_lon,
                 cell_id,
-                duration_secs: t_end - t_start,
+                duration_secs,
                 point_count: count,
             });
             i = j;
+        } else if j == n {
+            break;
         } else {
             i += 1;
         }

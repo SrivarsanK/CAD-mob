@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Cpu, Radio, RefreshCw, ShieldCheck, Train } from "lucide-react";
 import { PUBLIC_GTFS_RT_PRESETS } from "@/lib/transit/feeds";
 import type { GtfsRtTripUpdate, GtfsRtVehicle } from "@/lib/wasm/types";
@@ -24,54 +24,85 @@ interface TransitApiResponse {
   };
 }
 
+const MAX_DISPLAYED_ROWS = 40;
+
 export default function TransitPage() {
   const [selectedPreset, setSelectedPreset] = useState<string>(PUBLIC_GTFS_RT_PRESETS[0].id);
   const [customUrl, setCustomUrl] = useState<string>("");
   const [result, setResult] = useState<TransitApiResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
 
-  const fetchFeed = useCallback(async (query: string) => {
-    setLoading(true);
+  const abortRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef<number>(0);
+
+  const startRequest = useCallback(async (query: string) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+
     try {
-      const res = await fetch(`/api/transit?${query}`);
+      const res = await fetch(`/api/transit?${query}`, { signal: controller.signal });
       const json = (await res.json()) as TransitApiResponse;
+      if (reqId !== requestIdRef.current) return;
       setResult(json);
-    } catch {
+      setLoading(false);
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (reqId !== requestIdRef.current) return;
       setResult({ status: "error", error: "Failed to contact /api/transit endpoint." });
-    } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+
     fetch(`/api/transit?preset=${encodeURIComponent(PUBLIC_GTFS_RT_PRESETS[0].id)}`, {
       signal: controller.signal,
     })
       .then((res) => res.json() as Promise<TransitApiResponse>)
       .then((json) => {
+        if (reqId !== requestIdRef.current) return;
         setResult(json);
         setLoading(false);
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        if (reqId !== requestIdRef.current) return;
         setResult({ status: "error", error: "Failed to contact /api/transit endpoint." });
         setLoading(false);
       });
-    return () => controller.abort();
+
+    return () => {
+      controller.abort();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+    };
   }, []);
+
+  const triggerFeedLoad = (query: string) => {
+    setLoading(true);
+    void startRequest(query);
+  };
 
   const handleSelectPreset = (presetId: string) => {
     setCustomUrl("");
     setSelectedPreset(presetId);
-    void fetchFeed(`preset=${encodeURIComponent(presetId)}`);
+    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`);
   };
 
   const handleCustomSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!customUrl.trim()) return;
-    void fetchFeed(`url=${encodeURIComponent(customUrl.trim())}`);
+    triggerFeedLoad(`url=${encodeURIComponent(customUrl.trim())}`);
   };
+
+  const displayedVehicles = result?.data?.vehicles.slice(0, MAX_DISPLAYED_ROWS) ?? [];
+  const displayedUpdates = result?.data?.tripUpdates.slice(0, MAX_DISPLAYED_ROWS) ?? [];
 
   return (
     <main className="v2-root min-h-screen pt-24 px-4 sm:px-6 pb-16 max-w-6xl mx-auto space-y-6">
@@ -85,16 +116,17 @@ export default function TransitPage() {
             GTFS-Realtime Feed Inspector
           </h1>
           <p className="text-sm text-claude-text-secondary max-w-2xl">
-            Fetches public HTTPS GTFS-Realtime protobuf feeds through an SSRF-hardened proxy and
-            decodes binary <code className="font-mono text-white">FeedMessage</code> frames in safe
-            Rust WebAssembly without <code className="font-mono text-white">protobufjs</code>.
+            Fetches public HTTPS GTFS-Realtime protobuf feeds through a DNS-pinned, SSRF-hardened
+            proxy and decodes binary <code className="font-mono text-white">FeedMessage</code>{" "}
+            frames in safe Rust WebAssembly without{" "}
+            <code className="font-mono text-white">protobufjs</code>.
           </p>
         </div>
 
         <button
           type="button"
           onClick={() =>
-            void fetchFeed(
+            triggerFeedLoad(
               customUrl.trim()
                 ? `url=${encodeURIComponent(customUrl.trim())}`
                 : `preset=${encodeURIComponent(selectedPreset)}`,
@@ -128,12 +160,16 @@ export default function TransitPage() {
         </div>
 
         <form onSubmit={handleCustomSubmit} className="flex flex-col sm:flex-row gap-2">
+          <label htmlFor="custom-gtfs-rt-url" className="sr-only">
+            Custom public HTTPS GTFS-RT protobuf URL
+          </label>
           <input
+            id="custom-gtfs-rt-url"
             type="url"
             value={customUrl}
             onChange={(e) => setCustomUrl(e.target.value)}
             placeholder="Custom public HTTPS GTFS-RT .pb URL (private/loopback/metadata IPs blocked)"
-            className="flex-1 rounded-xl bg-black/40 border border-white/15 px-3.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-claude-accent"
+            className="flex-1 rounded-xl bg-black/40 border border-white/15 px-3.5 py-2 text-base sm:text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-claude-accent"
           />
           <button
             type="submit"
@@ -195,20 +231,21 @@ export default function TransitPage() {
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-bold text-white flex items-center gap-2">
                   <Train size={15} className="text-claude-accent" />
-                  Vehicle Positions ({result.data.vehicles.length} shown)
+                  Vehicle Positions ({displayedVehicles.length} of {result.data.vehicles.length}{" "}
+                  shown)
                 </h2>
                 <span className="text-[10px] font-mono text-claude-text-muted">
-                  GTFS-RT v{result.data.version ?? "2.0"}
+                  {result.data.version ? `GTFS-RT v${result.data.version}` : "GTFS-RT"}
                 </span>
               </div>
 
-              {result.data.vehicles.length === 0 ? (
+              {displayedVehicles.length === 0 ? (
                 <p className="text-xs text-claude-text-muted">
                   This feed contains no vehicle position entities (try a VehiclePositions feed).
                 </p>
               ) : (
                 <div className="max-h-96 overflow-y-auto custom-scrollbar divide-y divide-white/5 text-xs font-mono">
-                  {result.data.vehicles.slice(0, 40).map((v) => (
+                  {displayedVehicles.map((v) => (
                     <div key={v.entity_id} className="py-2 flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="text-white font-semibold truncate">
@@ -233,22 +270,22 @@ export default function TransitPage() {
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-bold text-white flex items-center gap-2">
                   <Cpu size={15} className="text-sky-400" />
-                  Trip Updates ({result.data.tripUpdates.length} shown)
+                  Trip Updates ({displayedUpdates.length} of {result.data.tripUpdates.length} shown)
                 </h2>
                 <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-300">
                   <ShieldCheck size={12} />
-                  SSRF Guarded
+                  DNS-Pinned SSRF Guard
                 </span>
               </div>
 
-              {result.data.tripUpdates.length === 0 ? (
+              {displayedUpdates.length === 0 ? (
                 <p className="text-xs text-claude-text-muted">
                   This feed contains no trip update entities (try a TripUpdates or combined feed).
                 </p>
               ) : (
                 <div className="max-h-96 overflow-y-auto custom-scrollbar divide-y divide-white/5 text-xs font-mono">
-                  {result.data.tripUpdates.slice(0, 40).map((tu) => {
-                    const delay = tu.arrival_delay_secs ?? 0;
+                  {displayedUpdates.map((tu) => {
+                    const delay = tu.arrival_delay_secs;
                     return (
                       <div
                         key={tu.entity_id}
@@ -262,17 +299,23 @@ export default function TransitPage() {
                             Stop: {tu.stop_id ?? "N/A"}
                           </div>
                         </div>
-                        <span
-                          className={`text-[11px] font-semibold shrink-0 ${
-                            delay > 60
-                              ? "text-rose-300"
-                              : delay < -30
-                                ? "text-sky-300"
-                                : "text-emerald-300"
-                          }`}
-                        >
-                          {delay > 0 ? `+${delay}s` : delay < 0 ? `${delay}s` : "On time"}
-                        </span>
+                        {delay == null ? (
+                          <span className="text-[11px] text-claude-text-muted shrink-0">
+                            Delay unavailable
+                          </span>
+                        ) : (
+                          <span
+                            className={`text-[11px] font-semibold shrink-0 ${
+                              delay > 60
+                                ? "text-rose-300"
+                                : delay < -30
+                                  ? "text-sky-300"
+                                  : "text-emerald-300"
+                            }`}
+                          >
+                            {delay > 0 ? `+${delay}s` : delay < 0 ? `${delay}s` : "On time"}
+                          </span>
+                        )}
                       </div>
                     );
                   })}

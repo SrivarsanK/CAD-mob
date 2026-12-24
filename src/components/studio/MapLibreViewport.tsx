@@ -5,6 +5,7 @@ import * as maplibregl from "maplibre-gl";
 import type { AnalysisReport, ClosureImpactReport, ClosureZone } from "@/lib/wasm/types";
 
 export type DrawMode = "idle" | "bbox" | "polygon";
+export type BasemapMode = "carto" | "offline";
 
 export interface LayerVisibility {
   trips: boolean;
@@ -18,7 +19,9 @@ interface MapLibreViewportProps {
   report: AnalysisReport | null;
   closureImpact: ClosureImpactReport | null;
   layers: LayerVisibility;
+  basemapMode: BasemapMode;
   drawMode: DrawMode;
+  drawSessionId: number;
   onCompleteClosure: (zone: ClosureZone) => void;
   onCancelDraw: () => void;
 }
@@ -199,7 +202,9 @@ export default function MapLibreViewport({
   report,
   closureImpact,
   layers,
+  basemapMode,
   drawMode,
+  drawSessionId,
   onCompleteClosure,
   onCancelDraw,
 }: MapLibreViewportProps) {
@@ -207,20 +212,28 @@ export default function MapLibreViewport({
   const mapRef = useRef<maplibregl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
   const [draftState, setDraftState] = useState<{
+    sessionId: number;
     mode: DrawMode;
     points: [number, number][];
-  }>({ mode: "idle", points: [] });
+  }>({ sessionId: 0, mode: "idle", points: [] });
   const draftPoints = useMemo(
-    () => (drawMode === "idle" || draftState.mode !== drawMode ? [] : draftState.points),
-    [drawMode, draftState],
+    () =>
+      drawMode === "idle" ||
+      draftState.mode !== drawMode ||
+      draftState.sessionId !== drawSessionId
+        ? []
+        : draftState.points,
+    [drawMode, drawSessionId, draftState],
   );
   const drawModeRef = useRef<DrawMode>(drawMode);
+  const drawSessionRef = useRef<number>(drawSessionId);
   const draftPointsRef = useRef<[number, number][]>(draftPoints);
   const onCompleteRef = useRef(onCompleteClosure);
 
   useEffect(() => {
     drawModeRef.current = drawMode;
-  }, [drawMode]);
+    drawSessionRef.current = drawSessionId;
+  }, [drawMode, drawSessionId]);
 
   useEffect(() => {
     draftPointsRef.current = draftPoints;
@@ -431,23 +444,26 @@ export default function MapLibreViewport({
 
         if (mode === "bbox") {
           const prev = draftPointsRef.current;
+          const sid = drawSessionRef.current;
           if (prev.length === 0) {
-            setDraftState({ mode: "bbox", points: [pt] });
+            setDraftState({ sessionId: sid, mode: "bbox", points: [pt] });
           } else {
             const first = prev[0];
             const min_lon = Math.min(first[0], pt[0]);
             const max_lon = Math.max(first[0], pt[0]);
             const min_lat = Math.min(first[1], pt[1]);
             const max_lat = Math.max(first[1], pt[1]);
-            setDraftState({ mode: "idle", points: [] });
+            setDraftState({ sessionId: sid, mode: "idle", points: [] });
             if (max_lon - min_lon > 1e-5 && max_lat - min_lat > 1e-5) {
               onCompleteRef.current({ kind: "bbox", min_lon, min_lat, max_lon, max_lat });
             }
           }
         } else if (mode === "polygon") {
+          const sid = drawSessionRef.current;
           setDraftState((prev) => ({
+            sessionId: sid,
             mode: "polygon",
-            points: prev.mode === "polygon" ? [...prev.points, pt] : [pt],
+            points: prev.mode === "polygon" && prev.sessionId === sid ? [...prev.points, pt] : [pt],
           }));
         }
       });
@@ -488,19 +504,34 @@ export default function MapLibreViewport({
       buildStaysGeoJson(report),
     );
 
+    if (map.getLayer("carto-dark-layer")) {
+      map.setLayoutProperty(
+        "carto-dark-layer",
+        "visibility",
+        basemapMode === "carto" ? "visible" : "none",
+      );
+    }
+
     if (report) {
       const { min_lon, min_lat, max_lon, max_lat } = report.bounds;
-      if (max_lon > min_lon && max_lat > min_lat) {
+      if (
+        Number.isFinite(min_lon) &&
+        Number.isFinite(min_lat) &&
+        Number.isFinite(max_lon) &&
+        Number.isFinite(max_lat)
+      ) {
+        const lonPad = max_lon - min_lon < 1e-5 ? 0.004 : 0;
+        const latPad = max_lat - min_lat < 1e-5 ? 0.004 : 0;
         map.fitBounds(
           [
-            [min_lon, min_lat],
-            [max_lon, max_lat],
+            [Math.max(-180, min_lon - lonPad), Math.max(-85, min_lat - latPad)],
+            [Math.min(180, max_lon + lonPad), Math.min(85, max_lat + latPad)],
           ],
           { padding: 52, duration: 550, maxZoom: 15 },
         );
       }
     }
-  }, [report, closureImpact, mapReady]);
+  }, [report, closureImpact, basemapMode, mapReady]);
 
   // Sync closure & detour sources
   useEffect(() => {
@@ -543,7 +574,7 @@ export default function MapLibreViewport({
   const finishPolygon = () => {
     if (draftPoints.length >= 3) {
       const ring = [...draftPoints];
-      setDraftState({ mode: "idle", points: [] });
+      setDraftState({ sessionId: drawSessionId, mode: "idle", points: [] });
       onCompleteClosure({ kind: "polygon", ring });
     }
   };
@@ -576,7 +607,7 @@ export default function MapLibreViewport({
             <button
               type="button"
               onClick={() => {
-                setDraftState({ mode: "idle", points: [] });
+                setDraftState({ sessionId: drawSessionId, mode: "idle", points: [] });
                 onCancelDraw();
               }}
               className="px-2.5 py-1 rounded-lg bg-white/10 text-slate-200 hover:bg-white/20 transition-colors"

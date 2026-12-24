@@ -426,7 +426,9 @@ fn parse_tdrive_csv(input: &str) -> Result<Vec<Trajectory>, CadMobError> {
         for pt in pts {
             if let (Some(prev), Some(curr_t)) = (current.last(), pt.timestamp_secs)
                 && let Some(prev_t) = prev.timestamp_secs
-                && curr_t - prev_t > TDRIVE_TRIP_SPLIT_GAP_SECS
+                && curr_t
+                    .checked_sub(prev_t)
+                    .is_some_and(|gap| gap > TDRIVE_TRIP_SPLIT_GAP_SECS)
             {
                 let id = format!("tdrive-{taxi_id}-s{segment_num}");
                 trajectories.push(Trajectory {
@@ -604,9 +606,25 @@ fn parse_gtfs_stop_times(input: &str) -> Result<Vec<Trajectory>, CadMobError> {
     Ok(out)
 }
 
+fn normalize_unix_timestamp(raw: i64) -> i64 {
+    // Convert millisecond timestamps to seconds when magnitude exceeds year 2286 in seconds.
+    if raw.abs() > 10_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
 fn parse_json_timestamp(val: &Value) -> Option<i64> {
     match val {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
+                    .map(|f| f as i64)
+            })
+            .map(normalize_unix_timestamp),
         Value::String(s) => parse_timestamp_secs(s),
         _ => None,
     }
@@ -619,12 +637,7 @@ pub fn parse_timestamp_secs(raw: &str) -> Option<i64> {
         return None;
     }
     if let Ok(unix) = s.parse::<i64>() {
-        // Convert millisecond timestamps to seconds if > year 2286 in seconds.
-        return Some(if unix.abs() > 10_000_000_000 {
-            unix / 1_000
-        } else {
-            unix
-        });
+        return Some(normalize_unix_timestamp(unix));
     }
 
     let s = s

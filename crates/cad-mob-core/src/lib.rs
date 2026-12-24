@@ -181,4 +181,160 @@ mod tests {
         .expect_err("degenerate polygon must fail");
         assert!(matches!(err, CadMobError::InvalidClosureZone(_)));
     }
+
+    #[test]
+    fn normalizes_numeric_ms_timestamps_and_enforces_order_across_untimed_points() {
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": { "id": "ms-numeric", "timestamps": [1700000000000, 1700000060000] },
+                    "geometry": { "type": "LineString", "coordinates": [[-8.62, 41.15], [-8.615, 41.15]] }
+                },
+                {
+                    "type": "Feature",
+                    "properties": { "id": "untimed-gap", "timestamps": [1000, null, 900, 1060] },
+                    "geometry": { "type": "LineString", "coordinates": [[-8.62, 41.15], [-8.619, 41.15], [-8.618, 41.15], [-8.617, 41.15]] }
+                }
+            ]
+        }"#;
+        let report = analyze_dataset(geojson, DatasetFormat::GeoJson, &AnalysisConfig::default())
+            .expect("should analyze");
+        assert_eq!(report.cleaning.dropped_duplicate_timestamps, 1);
+        assert_eq!(report.trips.len(), 2);
+        assert_eq!(report.trips[0].duration_secs, Some(60.0));
+        assert_eq!(report.trips[1].duration_secs, Some(60.0));
+    }
+
+    #[test]
+    fn rejects_overflowing_timestamp_differences_without_negative_duration() {
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "id": "overflow-ts", "timestamps": [-9000000000000000000, 9000000000000000000] },
+                "geometry": { "type": "LineString", "coordinates": [[-8.62, 41.15], [-8.619, 41.15]] }
+            }]
+        }"#;
+        // Normalized / 1000 -> [-9e15, +9e15], diff = 1.8e16 fits i64; check direct raw extreme too:
+        let raw_trips = vec![Trajectory {
+            id: "raw-overflow".to_string(),
+            source_format: DatasetFormat::GeoJson,
+            points: vec![
+                TrajectoryPoint {
+                    lat: 41.15,
+                    lon: -8.62,
+                    timestamp_secs: Some(i64::MIN + 5),
+                },
+                TrajectoryPoint {
+                    lat: 41.15,
+                    lon: -8.619,
+                    timestamp_secs: Some(i64::MAX - 5),
+                },
+            ],
+        }];
+        let res = crate::analytics::validate_config(&AnalysisConfig::default()).expect("cfg");
+        let err = crate::analytics::clean_trajectories(&raw_trips, &AnalysisConfig::default(), res);
+        assert!(matches!(err, Err(CadMobError::NoValidTrajectories)));
+        assert!(
+            analyze_dataset(geojson, DatasetFormat::GeoJson, &AnalysisConfig::default()).is_ok()
+        );
+    }
+
+    #[test]
+    fn polygon_detour_avoids_closure_with_visible_connectors() {
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "id": "triangle-cross" },
+                "geometry": { "type": "LineString", "coordinates": [[0.0, -0.001], [0.0, 0.003]] }
+            }]
+        }"#;
+        let zone = ClosureZone::Polygon {
+            ring: vec![[-0.01, 0.0], [0.01, 0.0], [0.0, 0.001]],
+        };
+        let impact = simulate_zone_closure(
+            geojson,
+            DatasetFormat::GeoJson,
+            &AnalysisConfig::default(),
+            &zone,
+        )
+        .expect("closure simulation");
+        assert_eq!(impact.affected_trips, 1);
+        let open_ring = crate::geo_math::normalize_closure_ring(&zone).expect("ring");
+        let detour = &impact.detoured_trips[0].detoured_coordinates;
+        assert!(detour.len() >= 3);
+        for seg in detour.windows(2) {
+            assert!(
+                !crate::geo_math::segment_intersects_polygon(seg[0], seg[1], &open_ring),
+                "detour segment {:?} -> {:?} unexpectedly intersected closure zone",
+                seg[0],
+                seg[1]
+            );
+        }
+    }
+
+    #[test]
+    fn detour_distance_reports_actual_returned_geometry_length() {
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "id": "zigzag-inside" },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-0.02, 0.0], [-0.009, -0.009], [0.009, 0.009], [-0.009, 0.009], [0.009, -0.009], [0.02, 0.0]]
+                }
+            }]
+        }"#;
+        let zone = ClosureZone::Bbox {
+            min_lon: -0.01,
+            min_lat: -0.01,
+            max_lon: 0.01,
+            max_lat: 0.01,
+        };
+        let impact = simulate_zone_closure(
+            geojson,
+            DatasetFormat::GeoJson,
+            &AnalysisConfig::default(),
+            &zone,
+        )
+        .expect("closure");
+        let detoured = &impact.detoured_trips[0];
+        let expected = crate::geo_math::polyline_distance_km(&detoured.detoured_coordinates);
+        assert!(
+            (detoured.detour_distance_km - expected).abs() < 0.01,
+            "reported {} vs actual {}",
+            detoured.detour_distance_km,
+            expected
+        );
+        assert_eq!(detoured.detour_delta_km, 0.0);
+    }
+
+    #[test]
+    fn stay_centroid_in_unvisited_cell_still_appears_in_hotspots() {
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "id": "split-cell-stay", "timestamps": [0, 180] },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-8.62439987, 41.15344723], [-8.62360758, 41.15458959]]
+                }
+            }]
+        }"#;
+        let report = analyze_dataset(geojson, DatasetFormat::GeoJson, &AnalysisConfig::default())
+            .expect("should analyze");
+        assert_eq!(report.stay_points.len(), 1);
+        let stay_cell = &report.stay_points[0].cell_id;
+        let hotspot = report
+            .hotspots
+            .iter()
+            .find(|h| &h.cell_id == stay_cell)
+            .expect("stay centroid cell must be recorded in hotspots");
+        assert_eq!(hotspot.stay_count, 1);
+    }
 }

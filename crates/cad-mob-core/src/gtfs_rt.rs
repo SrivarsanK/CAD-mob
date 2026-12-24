@@ -45,6 +45,7 @@ pub fn decode_gtfs_rt_feed(bytes: &[u8]) -> Result<GtfsRtFeed, CadMobError> {
 
     let mut feed = GtfsRtFeed::default();
     let mut cursor = Cursor::new(bytes);
+    let mut has_header = false;
 
     while !cursor.is_eof() {
         let (field_num, wire_type) = cursor.read_tag()?;
@@ -52,6 +53,7 @@ pub fn decode_gtfs_rt_feed(bytes: &[u8]) -> Result<GtfsRtFeed, CadMobError> {
             (1, 2) => {
                 let slice = cursor.read_bytes()?;
                 decode_header(slice, &mut feed)?;
+                has_header = true;
             }
             (2, 2) => {
                 let slice = cursor.read_bytes()?;
@@ -61,6 +63,12 @@ pub fn decode_gtfs_rt_feed(bytes: &[u8]) -> Result<GtfsRtFeed, CadMobError> {
             }
             (_, wt) => cursor.skip_field(wt, 0)?,
         }
+    }
+
+    if !has_header || feed.version.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        return Err(CadMobError::InvalidConfig(
+            "payload is missing a valid GTFS-Realtime FeedHeader version".to_string(),
+        ));
     }
 
     Ok(feed)
@@ -289,16 +297,23 @@ fn decode_trip_update(
 fn decode_stop_time_update(bytes: &[u8]) -> Result<DecodedStopTimeUpdate, CadMobError> {
     let mut cursor = Cursor::new(bytes);
     let mut stop_id = None;
-    let mut arrival_delay_secs = None;
-    let mut arrival_time = None;
+    let mut arrival_delay: Option<i64> = None;
+    let mut arrival_time: Option<i64> = None;
+    let mut departure_delay: Option<i64> = None;
+    let mut departure_time: Option<i64> = None;
 
     while !cursor.is_eof() {
         let (field_num, wire_type) = cursor.read_tag()?;
         match (field_num, wire_type) {
-            (2, 2) | (3, 2) => {
+            (2, 2) => {
                 let (d, t) = decode_stop_time_event(cursor.read_bytes()?)?;
-                arrival_delay_secs = arrival_delay_secs.or(d);
-                arrival_time = arrival_time.or(t);
+                arrival_delay = d.or(arrival_delay);
+                arrival_time = t.or(arrival_time);
+            }
+            (3, 2) => {
+                let (d, t) = decode_stop_time_event(cursor.read_bytes()?)?;
+                departure_delay = d.or(departure_delay);
+                departure_time = t.or(departure_time);
             }
             (4, 2) => stop_id = Some(cursor.read_string()?),
             (_, wt) => cursor.skip_field(wt, 3)?,
@@ -307,8 +322,8 @@ fn decode_stop_time_update(bytes: &[u8]) -> Result<DecodedStopTimeUpdate, CadMob
 
     Ok(DecodedStopTimeUpdate {
         stop_id,
-        arrival_delay_secs,
-        arrival_time,
+        arrival_delay_secs: arrival_delay.or(departure_delay),
+        arrival_time: arrival_time.or(departure_time),
     })
 }
 
@@ -344,7 +359,7 @@ impl<'a> Cursor<'a> {
     fn read_varint(&mut self) -> Result<u64, CadMobError> {
         let mut result: u64 = 0;
         let mut shift: u32 = 0;
-        for _ in 0..10 {
+        for idx in 0..10 {
             if self.pos >= self.bytes.len() {
                 return Err(CadMobError::InvalidConfig(
                     "unexpected EOF while reading protobuf varint".to_string(),
@@ -352,6 +367,11 @@ impl<'a> Cursor<'a> {
             }
             let byte = self.bytes[self.pos];
             self.pos += 1;
+            if idx == 9 && (byte & 0x80 != 0 || (byte & 0x7f) > 1) {
+                return Err(CadMobError::InvalidConfig(
+                    "protobuf varint overflows u64".to_string(),
+                ));
+            }
             result |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
                 return Ok(result);
@@ -535,5 +555,39 @@ mod tests {
     fn rejects_truncated_protobuf_without_panicking() {
         let truncated = [0x0a, 0x50, 0x01, 0x02];
         assert!(decode_gtfs_rt_feed(&truncated).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_header_and_overflowing_ten_byte_varint() {
+        // Non-feed unknown field 15 varint 1 -> missing required FeedHeader
+        let non_feed = [(15u8 << 3), 1u8];
+        assert!(decode_gtfs_rt_feed(&non_feed).is_err());
+
+        // Overflowing 10-byte varint: tenth byte payload = 2 (> 1)
+        let overflow = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut cursor = Cursor::new(&overflow);
+        assert!(cursor.read_varint().is_err());
+
+        // Valid u64::MAX 10-byte varint must succeed
+        let max_u64 = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let mut cursor_max = Cursor::new(&max_u64);
+        assert_eq!(cursor_max.read_varint().expect("u64::MAX"), u64::MAX);
+    }
+
+    #[test]
+    fn prefers_arrival_over_departure_regardless_of_field_order() {
+        let mut dep_ev = Vec::new();
+        encode_varint(1 << 3, &mut dep_ev);
+        encode_varint(300, &mut dep_ev);
+        let mut arr_ev = Vec::new();
+        encode_varint(1 << 3, &mut arr_ev);
+        encode_varint(60, &mut arr_ev);
+
+        // Departure (field 3) encoded BEFORE arrival (field 2)
+        let mut stu = Vec::new();
+        encode_len_field(3, &dep_ev, &mut stu);
+        encode_len_field(2, &arr_ev, &mut stu);
+        let decoded = decode_stop_time_update(&stu).expect("decode stu");
+        assert_eq!(decoded.arrival_delay_secs, Some(60));
     }
 }

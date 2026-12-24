@@ -7,7 +7,9 @@ import {
   Box,
   Cpu,
   Download,
+  EyeOff,
   Flame,
+  Globe,
   Layers,
   MapPin,
   Pentagon,
@@ -33,7 +35,11 @@ import {
   type EngineInfo,
 } from "@/lib/wasm/types";
 import HistogramChart from "./HistogramChart";
-import MapLibreViewport, { type DrawMode, type LayerVisibility } from "./MapLibreViewport";
+import MapLibreViewport, {
+  type BasemapMode,
+  type DrawMode,
+  type LayerVisibility,
+} from "./MapLibreViewport";
 
 type InspectorTab = "overview" | "od" | "hotspots" | "closure";
 
@@ -78,6 +84,8 @@ export default function MobilityStudio() {
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>("overview");
   const [drawMode, setDrawMode] = useState<DrawMode>("idle");
+  const [drawSessionId, setDrawSessionId] = useState<number>(0);
+  const [basemapMode, setBasemapMode] = useState<BasemapMode>("carto");
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [layers, setLayers] = useState<LayerVisibility>({
     trips: true,
@@ -88,38 +96,84 @@ export default function MobilityStudio() {
   });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const requestGenRef = useRef<number>(0);
 
-  const runAnalysis = useCallback(
-    async (
-      payload: string,
-      fmt: DatasetFormat,
-      cfg: AnalysisConfig,
-      closureZone: ClosureZone | null,
-    ) => {
-      if (!payload.trim()) return;
-      setBusy(true);
-      setError(null);
+  const cancelDraw = useCallback(() => {
+    setDrawMode("idle");
+    setDrawSessionId((n) => n + 1);
+  }, []);
+
+  const toggleDrawMode = (nextMode: Exclude<DrawMode, "idle">) => {
+    setDrawSessionId((n) => n + 1);
+    setDrawMode((prev) => (prev === nextMode ? "idle" : nextMode));
+  };
+
+  const executeAnalysisRun = useCallback(
+    async (params: {
+      gen: number;
+      sampleId: string;
+      label: string;
+      payload: string;
+      fmt: DatasetFormat;
+      cfg: AnalysisConfig;
+      closureZone: ClosureZone | null;
+      nextBasemap?: BasemapMode;
+    }) => {
+      const { gen, sampleId, label, payload, fmt, cfg, closureZone, nextBasemap } = params;
+      if (!payload.trim()) {
+        if (gen !== requestGenRef.current) return;
+        setReport(null);
+        setComputeMs(null);
+        setClosureImpact(null);
+        setClosureMs(null);
+        setActiveClosureZone(null);
+        setError("Input dataset is empty.");
+        setBusy(false);
+        return;
+      }
+
       try {
         const res = await analyzeTrajectoriesWasm(payload, { format: fmt, config: cfg });
-        setReport(res.data);
-        setComputeMs(res.elapsedMs);
+        if (gen !== requestGenRef.current) return;
 
+        let nextClosureImpact: ClosureImpactReport | null = null;
+        let nextClosureMs: number | null = null;
         if (closureZone) {
           const closureRes = await simulateZoneClosureWasm(payload, closureZone, {
             format: fmt,
             config: cfg,
           });
-          setClosureImpact(closureRes.data);
-          setClosureMs(closureRes.elapsedMs);
-        } else {
-          setClosureImpact(null);
-          setClosureMs(null);
+          if (gen !== requestGenRef.current) return;
+          nextClosureImpact = closureRes.data;
+          nextClosureMs = closureRes.elapsedMs;
         }
+
+        // Atomic commit: dataset identity, report, and closure result always match one completed run.
+        setActiveSampleId(sampleId);
+        setSourceLabel(label);
+        setRawInput(payload);
+        setInputFormat(fmt);
+        setConfig(cfg);
+        if (nextBasemap) setBasemapMode(nextBasemap);
+        setReport(res.data);
+        setComputeMs(res.elapsedMs);
+        setActiveClosureZone(closureZone);
+        setClosureImpact(nextClosureImpact);
+        setClosureMs(nextClosureMs);
+        setError(null);
       } catch (err) {
+        if (gen !== requestGenRef.current) return;
         const message = err instanceof Error ? err.message : "Failed to analyze dataset in WASM.";
+        setReport(null);
+        setComputeMs(null);
+        setClosureImpact(null);
+        setClosureMs(null);
+        setActiveClosureZone(null);
         setError(message);
       } finally {
-        setBusy(false);
+        if (gen === requestGenRef.current) {
+          setBusy(false);
+        }
       }
     },
     [],
@@ -127,17 +181,20 @@ export default function MobilityStudio() {
 
   const loadBundledSample = useCallback(
     async (sample: BundledSample) => {
+      const gen = ++requestGenRef.current;
       setBusy(true);
       setError(null);
-      setActiveSampleId(sample.id);
-      setSourceLabel(sample.name);
-      setDrawMode("idle");
+      setReport(null);
+      setComputeMs(null);
+      setClosureImpact(null);
+      setClosureMs(null);
+      setActiveClosureZone(null);
+      cancelDraw();
+
       const nextConfig: AnalysisConfig = {
         ...config,
         h3_resolution: sample.defaultH3Res,
       };
-      setConfig(nextConfig);
-      setActiveClosureZone(null);
 
       try {
         const res = await fetch(sample.path);
@@ -145,24 +202,36 @@ export default function MobilityStudio() {
           throw new Error(`Could not load sample fixture (${res.status}).`);
         }
         const text = await res.text();
-        setRawInput(text);
-        setInputFormat(sample.format);
-        await runAnalysis(text, sample.format, nextConfig, null);
+        if (gen !== requestGenRef.current) return;
+
+        await executeAnalysisRun({
+          gen,
+          sampleId: sample.id,
+          label: sample.name,
+          payload: text,
+          fmt: sample.format,
+          cfg: nextConfig,
+          closureZone: null,
+          nextBasemap: "carto",
+        });
       } catch (err) {
+        if (gen !== requestGenRef.current) return;
         setError(err instanceof Error ? err.message : "Failed to load bundled sample.");
         setBusy(false);
       }
     },
-    [config, runAnalysis],
+    [cancelDraw, config, executeAnalysisRun],
   );
 
-  // Initial engine metadata + default Porto sample load
+  // Initial engine metadata + default Porto sample load (shares requestGenRef to prevent race overwrite)
   useEffect(() => {
-    let cancelled = false;
+    let unmounted = false;
+    const gen = ++requestGenRef.current;
+
     (async () => {
       try {
         const info = await getEngineInfo();
-        if (!cancelled) setEngineInfo(info);
+        if (!unmounted) setEngineInfo(info);
       } catch {
         // Handled cleanly when analysis triggers
       }
@@ -170,77 +239,109 @@ export default function MobilityStudio() {
       const initialSample = BUNDLED_SAMPLES[0];
       try {
         const res = await fetch(initialSample.path);
+        if (!res.ok) throw new Error(`Could not load sample fixture (${res.status}).`);
         const text = await res.text();
-        if (cancelled) return;
-        setRawInput(text);
-        setInputFormat(initialSample.format);
+        if (unmounted || gen !== requestGenRef.current) return;
+
         const initialConfig: AnalysisConfig = {
           ...DEFAULT_ANALYSIS_CONFIG,
           h3_resolution: initialSample.defaultH3Res,
         };
-        setConfig(initialConfig);
-        const analysis = await analyzeTrajectoriesWasm(text, {
-          format: initialSample.format,
-          config: initialConfig,
+        await executeAnalysisRun({
+          gen,
+          sampleId: initialSample.id,
+          label: initialSample.name,
+          payload: text,
+          fmt: initialSample.format,
+          cfg: initialConfig,
+          closureZone: null,
+          nextBasemap: "carto",
         });
-        if (!cancelled) {
-          setReport(analysis.data);
-          setComputeMs(analysis.elapsedMs);
-          setBusy(false);
-        }
       } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Failed to initialize WASM engine.");
-          setBusy(false);
-        }
+        if (unmounted || gen !== requestGenRef.current) return;
+        setError(err instanceof Error ? err.message : "Failed to initialize WASM engine.");
+        setBusy(false);
       }
     })();
+
     return () => {
-      cancelled = true;
+      unmounted = true;
     };
-  }, []);
+  }, [executeAnalysisRun]);
 
   const handleLocalFile = async (file: File) => {
     if (file.size > MAX_UPLOAD_BYTES) {
       setError("File exceeds 25 MiB browser memory safety limit.");
       return;
     }
+
+    const gen = ++requestGenRef.current;
     setBusy(true);
     setError(null);
-    setActiveSampleId("local");
-    setSourceLabel(`Local File: ${file.name}`);
+    setReport(null);
+    setComputeMs(null);
+    setClosureImpact(null);
+    setClosureMs(null);
     setActiveClosureZone(null);
-    setDrawMode("idle");
+    cancelDraw();
 
     try {
       const text = await file.text();
-      setRawInput(text);
-      setInputFormat("auto");
-      await runAnalysis(text, "auto", config, null);
+      if (gen !== requestGenRef.current) return;
+      if (!text.trim()) {
+        setError(`Local file "${file.name}" is empty.`);
+        setBusy(false);
+        return;
+      }
+
+      // Default private local files to offline blank dark canvas so viewport bounds do not leak to CARTO tiles.
+      await executeAnalysisRun({
+        gen,
+        sampleId: "local",
+        label: `Local File: ${file.name}`,
+        payload: text,
+        fmt: "auto",
+        cfg: config,
+        closureZone: null,
+        nextBasemap: "offline",
+      });
     } catch (err) {
+      if (gen !== requestGenRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to read local file.");
       setBusy(false);
     }
   };
 
   const applyClosure = async (zone: ClosureZone) => {
-    setDrawMode("idle");
-    setActiveClosureZone(zone);
+    cancelDraw();
     setActiveTab("closure");
-    if (!rawInput) return;
+    if (!rawInput.trim() || !report) return;
+
+    const gen = ++requestGenRef.current;
     setBusy(true);
     setError(null);
+    setClosureImpact(null);
+    setClosureMs(null);
+
     try {
       const res = await simulateZoneClosureWasm(rawInput, zone, {
         format: inputFormat,
         config,
       });
+      if (gen !== requestGenRef.current) return;
+      setActiveClosureZone(zone);
       setClosureImpact(res.data);
       setClosureMs(res.elapsedMs);
     } catch (err) {
+      if (gen !== requestGenRef.current) return;
+      setActiveClosureZone(null);
+      setClosureImpact(null);
+      setClosureMs(null);
       setError(err instanceof Error ? err.message : "Zone-closure simulation failed.");
     } finally {
-      setBusy(false);
+      if (gen === requestGenRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -248,23 +349,47 @@ export default function MobilityStudio() {
     setActiveClosureZone(null);
     setClosureImpact(null);
     setClosureMs(null);
-    setDrawMode("idle");
+    cancelDraw();
   };
 
   const updateResolution = async (resVal: number) => {
+    if (!rawInput.trim()) return;
+    const gen = ++requestGenRef.current;
+    setBusy(true);
+    setError(null);
     const nextConfig = { ...config, h3_resolution: resVal };
-    setConfig(nextConfig);
-    await runAnalysis(rawInput, inputFormat, nextConfig, activeClosureZone);
+    await executeAnalysisRun({
+      gen,
+      sampleId: activeSampleId,
+      label: sourceLabel,
+      payload: rawInput,
+      fmt: inputFormat,
+      cfg: nextConfig,
+      closureZone: activeClosureZone,
+    });
   };
 
   const updateMaxSpeed = async (maxSpeed: number) => {
+    if (!rawInput.trim()) return;
+    const gen = ++requestGenRef.current;
+    setBusy(true);
+    setError(null);
     const nextConfig = { ...config, max_speed_kmh: maxSpeed };
-    setConfig(nextConfig);
-    await runAnalysis(rawInput, inputFormat, nextConfig, activeClosureZone);
+    await executeAnalysisRun({
+      gen,
+      sampleId: activeSampleId,
+      label: sourceLabel,
+      payload: rawInput,
+      fmt: inputFormat,
+      cfg: nextConfig,
+      closureZone: activeClosureZone,
+    });
   };
 
+  const exportEnabled = Boolean(report) && !busy && !error;
+
   const exportGeoJson = () => {
-    if (!report) return;
+    if (!report || !exportEnabled) return;
     const features: GeoJSON.Feature[] = [
       ...report.trips.map((t) => ({
         type: "Feature" as const,
@@ -309,7 +434,7 @@ export default function MobilityStudio() {
   };
 
   const exportOdCsv = () => {
-    if (!report) return;
+    if (!report || !exportEnabled) return;
     const header = "origin_h3,destination_h3,trip_count,share_pct,mean_distance_km,mean_duration_secs";
     const rows = report.od_matrix.map(
       (r) =>
@@ -323,10 +448,10 @@ export default function MobilityStudio() {
   };
 
   const exportReportJson = () => {
-    if (!report) return;
+    if (!report || !exportEnabled) return;
     downloadTextFile(
       `cad-mob-${activeSampleId}-report.json`,
-      JSON.stringify({ analysis: report, closureImpact }, null, 2),
+      JSON.stringify({ source: sourceLabel, analysis: report, closureImpact }, null, 2),
       "application/json",
     );
   };
@@ -357,7 +482,7 @@ export default function MobilityStudio() {
               Drop GeoJSON, Porto CSV, T-Drive CSV, or GTFS File
             </div>
             <div className="text-xs text-claude-text-secondary font-mono">
-              Parsed 100% locally in Rust WebAssembly (zero server upload)
+              Parsed 100% locally in Rust WebAssembly (private offline map mode by default)
             </div>
           </div>
         </div>
@@ -455,16 +580,18 @@ export default function MobilityStudio() {
       <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <KpiCard
           label="Valid Trips"
-          value={report ? report.cleaning.valid_trips.toLocaleString() : "..."}
+          value={report ? report.cleaning.valid_trips.toLocaleString() : "N/A"}
           sub={
             report
               ? `${report.cleaning.dropped_trips} dropped / ${report.cleaning.raw_trips} raw`
-              : "Awaiting WASM"
+              : busy
+                ? "Computing in WASM..."
+                : "No valid dataset loaded"
           }
         />
         <KpiCard
           label="Cleaned GPS Points"
-          value={report ? report.cleaning.valid_points.toLocaleString() : "..."}
+          value={report ? report.cleaning.valid_points.toLocaleString() : "N/A"}
           sub={
             report
               ? `${
@@ -477,7 +604,7 @@ export default function MobilityStudio() {
         />
         <KpiCard
           label="Total Distance"
-          value={report ? `${report.total_distance_km.toFixed(1)} km` : "..."}
+          value={report ? `${report.total_distance_km.toFixed(1)} km` : "N/A"}
           sub={
             report
               ? `Median ${report.distance_km_stats.median.toFixed(2)} km/trip`
@@ -499,12 +626,12 @@ export default function MobilityStudio() {
         />
         <KpiCard
           label={`Active H3 (Res ${config.h3_resolution})`}
-          value={report ? report.unique_cells.toLocaleString() : "..."}
+          value={report ? report.unique_cells.toLocaleString() : "N/A"}
           sub={report ? `${report.od_matrix.length} top OD pairs` : ""}
         />
         <KpiCard
           label="Stay-Points"
-          value={report ? report.stay_points.length.toLocaleString() : "..."}
+          value={report ? report.stay_points.length.toLocaleString() : "N/A"}
           sub={
             computeMs !== null
               ? `WASM: ${computeMs.toFixed(1)} ms`
@@ -546,6 +673,20 @@ export default function MobilityStudio() {
                   {label}
                 </button>
               ))}
+
+              <button
+                type="button"
+                onClick={() => setBasemapMode((m) => (m === "carto" ? "offline" : "carto"))}
+                title="Toggle external CARTO raster tiles off for strict location privacy"
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                  basemapMode === "offline"
+                    ? "bg-emerald-500/15 text-emerald-200 border-emerald-500/35"
+                    : "bg-white/5 text-slate-300 border-white/10 hover:text-white"
+                }`}
+              >
+                {basemapMode === "offline" ? <EyeOff size={12} /> : <Globe size={12} />}
+                {basemapMode === "offline" ? "Private Canvas" : "CARTO Tiles"}
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -553,8 +694,8 @@ export default function MobilityStudio() {
                 <button
                   type="button"
                   onClick={() => void applyClosure(activeSampleObj.presetClosure)}
-                  disabled={busy}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-200 transition-colors"
+                  disabled={busy || !report}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-200 transition-colors disabled:opacity-40"
                 >
                   <AlertTriangle size={12} />
                   {activeSampleObj.presetClosureLabel}
@@ -562,8 +703,9 @@ export default function MobilityStudio() {
               )}
               <button
                 type="button"
-                onClick={() => setDrawMode(drawMode === "bbox" ? "idle" : "bbox")}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                onClick={() => toggleDrawMode("bbox")}
+                disabled={!report}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors disabled:opacity-40 ${
                   drawMode === "bbox"
                     ? "bg-orange-500 text-white border-orange-400"
                     : "bg-white/5 text-slate-200 border-white/10 hover:bg-white/10"
@@ -574,8 +716,9 @@ export default function MobilityStudio() {
               </button>
               <button
                 type="button"
-                onClick={() => setDrawMode(drawMode === "polygon" ? "idle" : "polygon")}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                onClick={() => toggleDrawMode("polygon")}
+                disabled={!report}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors disabled:opacity-40 ${
                   drawMode === "polygon"
                     ? "bg-orange-500 text-white border-orange-400"
                     : "bg-white/5 text-slate-200 border-white/10 hover:bg-white/10"
@@ -602,9 +745,11 @@ export default function MobilityStudio() {
               report={report}
               closureImpact={closureImpact}
               layers={layers}
+              basemapMode={basemapMode}
               drawMode={drawMode}
+              drawSessionId={drawSessionId}
               onCompleteClosure={(zone) => void applyClosure(zone)}
-              onCancelDraw={() => setDrawMode("idle")}
+              onCancelDraw={cancelDraw}
             />
           </div>
 
@@ -619,7 +764,7 @@ export default function MobilityStudio() {
                     key={r}
                     type="button"
                     onClick={() => void updateResolution(r)}
-                    disabled={busy}
+                    disabled={busy || !rawInput.trim()}
                     className={`px-2 py-0.5 rounded font-mono text-[11px] ${
                       config.h3_resolution === r
                         ? "bg-claude-accent text-white"
@@ -636,7 +781,7 @@ export default function MobilityStudio() {
                 <select
                   value={config.max_speed_kmh}
                   onChange={(e) => void updateMaxSpeed(Number(e.target.value))}
-                  disabled={busy}
+                  disabled={busy || !rawInput.trim()}
                   className="bg-black/40 border border-white/15 rounded-lg px-2 py-1 text-white font-mono text-[11px]"
                 >
                   <option value={80}>80 km/h (Strict Urban)</option>
@@ -651,7 +796,7 @@ export default function MobilityStudio() {
               <button
                 type="button"
                 onClick={exportGeoJson}
-                disabled={!report}
+                disabled={!exportEnabled}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 disabled:opacity-40"
               >
                 <Download size={13} />
@@ -660,7 +805,7 @@ export default function MobilityStudio() {
               <button
                 type="button"
                 onClick={exportOdCsv}
-                disabled={!report}
+                disabled={!exportEnabled}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 disabled:opacity-40"
               >
                 <Download size={13} />
@@ -669,7 +814,7 @@ export default function MobilityStudio() {
               <button
                 type="button"
                 onClick={exportReportJson}
-                disabled={!report}
+                disabled={!exportEnabled}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 disabled:opacity-40"
               >
                 <Download size={13} />
@@ -708,9 +853,11 @@ export default function MobilityStudio() {
 
           <div className="flex-1 rounded-2xl bg-claude-surface border border-white/10 p-4 overflow-y-auto custom-scrollbar max-h-[680px] space-y-4">
             {!report ? (
-              <div className="h-64 flex flex-col items-center justify-center gap-2 text-claude-text-muted text-xs font-mono">
-                <Cpu size={22} className="animate-pulse text-claude-accent" />
-                Running cad-mob-core WASM...
+              <div className="h-64 flex flex-col items-center justify-center gap-2 text-claude-text-muted text-xs font-mono text-center px-4">
+                <Cpu size={22} className={busy ? "animate-pulse text-claude-accent" : "text-slate-500"} />
+                {busy
+                  ? "Running cad-mob-core WASM..."
+                  : "Load a bundled sample or drop a valid trajectory file to inspect metrics."}
               </div>
             ) : activeTab === "overview" ? (
               <>
@@ -1003,12 +1150,20 @@ export default function MobilityStudio() {
         </aside>
       </section>
 
-      {activeSampleObj && (
-        <footer className="text-[11px] text-claude-text-muted font-mono flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/5">
-          <span>{activeSampleObj.attribution}</span>
-          <span>Basemap: CartoDB Dark Matter (OSM) &middot; Compute: Rust cad-mob-core WASM</span>
-        </footer>
-      )}
+      <footer className="text-[11px] text-claude-text-muted font-mono flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/5">
+        <span>
+          {activeSampleObj
+            ? activeSampleObj.attribution
+            : "Local browser dataset (zero server upload)"}
+        </span>
+        <span>
+          Basemap:{" "}
+          {basemapMode === "carto"
+            ? "CartoDB Dark Matter (OSM)"
+            : "Offline Private Canvas (0 external tile calls)"}{" "}
+          &middot; Compute: Rust cad-mob-core WASM
+        </span>
+      </footer>
     </main>
   );
 }

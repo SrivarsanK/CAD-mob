@@ -92,7 +92,7 @@ pub(crate) fn compute_closure_impact(
         record_corridors(&detoured_cells, &mut post_corridors);
 
         let base_km = trip.distance_km;
-        let detour_km = polyline_distance_km(&detoured_coords).max(base_km);
+        let detour_km = polyline_distance_km(&detoured_coords);
         let delta_km = (detour_km - base_km).max(0.0);
 
         baseline_affected_distance_km += base_km;
@@ -250,7 +250,7 @@ fn reroute_around_zone(
                 let next_inside = point_in_polygon(next, open_ring);
                 if !next_inside && segment_intersects_polygon(p, next, open_ring) {
                     // Direct segment crosses the zone without a vertex inside.
-                    let bypass = shortest_perimeter_path(p, next, clearance_ring);
+                    let bypass = shortest_perimeter_path(p, next, open_ring, clearance_ring);
                     for bp in bypass {
                         push_dedup(&mut out, bp);
                     }
@@ -277,7 +277,7 @@ fn reroute_around_zone(
             nearest_ring_vertex(coords[i - 1], clearance_ring)
         };
 
-        let bypass = shortest_perimeter_path(entry_anchor, exit_anchor, clearance_ring);
+        let bypass = shortest_perimeter_path(entry_anchor, exit_anchor, open_ring, clearance_ring);
         for bp in bypass {
             push_dedup(&mut out, bp);
         }
@@ -303,34 +303,32 @@ fn nearest_ring_index(point: [f64; 2], ring: &[[f64; 2]]) -> usize {
     best_idx
 }
 
-fn shortest_perimeter_path(entry: [f64; 2], exit: [f64; 2], ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let n = ring.len();
-    let start_idx = nearest_ring_index(entry, ring);
-    let end_idx = nearest_ring_index(exit, ring);
-
-    if start_idx == end_idx {
-        return vec![ring[start_idx]];
+fn visible_ring_indices(
+    anchor: [f64; 2],
+    open_ring: &[[f64; 2]],
+    clearance_ring: &[[f64; 2]],
+) -> Vec<usize> {
+    let visible: Vec<usize> = clearance_ring
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &v)| (!segment_intersects_polygon(anchor, v, open_ring)).then_some(idx))
+        .collect();
+    if visible.is_empty() {
+        vec![nearest_ring_index(anchor, clearance_ring)]
+    } else {
+        visible
     }
+}
 
-    let mut cw: Vec<[f64; 2]> = Vec::new();
-    let mut idx = start_idx;
-    loop {
-        cw.push(ring[idx]);
-        if idx == end_idx {
-            break;
-        }
-        idx = (idx + 1) % n;
-    }
-
-    let mut ccw: Vec<[f64; 2]> = Vec::new();
-    let mut idx = start_idx;
-    loop {
-        ccw.push(ring[idx]);
-        if idx == end_idx {
-            break;
-        }
-        idx = (idx + n - 1) % n;
-    }
+fn shortest_perimeter_path(
+    entry: [f64; 2],
+    exit: [f64; 2],
+    open_ring: &[[f64; 2]],
+    clearance_ring: &[[f64; 2]],
+) -> Vec<[f64; 2]> {
+    let n = clearance_ring.len();
+    let start_candidates = visible_ring_indices(entry, open_ring, clearance_ring);
+    let end_candidates = visible_ring_indices(exit, open_ring, clearance_ring);
 
     let path_cost = |waypoints: &[[f64; 2]]| -> f64 {
         let mut total = haversine_meters(entry[1], entry[0], waypoints[0][1], waypoints[0][0]);
@@ -341,11 +339,54 @@ fn shortest_perimeter_path(entry: [f64; 2], exit: [f64; 2], ring: &[[f64; 2]]) -
         total + haversine_meters(last[1], last[0], exit[1], exit[0])
     };
 
-    if path_cost(&cw) <= path_cost(&ccw) {
-        cw
-    } else {
-        ccw
+    let mut best_path: Option<Vec<[f64; 2]>> = None;
+    let mut best_cost = f64::INFINITY;
+
+    for &start_idx in &start_candidates {
+        for &end_idx in &end_candidates {
+            if start_idx == end_idx {
+                let candidate = vec![clearance_ring[start_idx]];
+                let cost = path_cost(&candidate);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_path = Some(candidate);
+                }
+                continue;
+            }
+
+            let mut cw: Vec<[f64; 2]> = Vec::new();
+            let mut idx = start_idx;
+            loop {
+                cw.push(clearance_ring[idx]);
+                if idx == end_idx {
+                    break;
+                }
+                idx = (idx + 1) % n;
+            }
+            let cw_cost = path_cost(&cw);
+            if cw_cost < best_cost {
+                best_cost = cw_cost;
+                best_path = Some(cw);
+            }
+
+            let mut ccw: Vec<[f64; 2]> = Vec::new();
+            let mut idx = start_idx;
+            loop {
+                ccw.push(clearance_ring[idx]);
+                if idx == end_idx {
+                    break;
+                }
+                idx = (idx + n - 1) % n;
+            }
+            let ccw_cost = path_cost(&ccw);
+            if ccw_cost < best_cost {
+                best_cost = ccw_cost;
+                best_path = Some(ccw);
+            }
+        }
     }
+
+    best_path.unwrap_or_else(|| vec![nearest_ring_vertex(entry, clearance_ring)])
 }
 
 fn push_dedup(out: &mut Vec<[f64; 2]>, pt: [f64; 2]) {

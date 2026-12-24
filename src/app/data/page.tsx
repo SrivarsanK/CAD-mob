@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, CheckCircle2, Cpu, Database, FileText, Play, Upload } from "lucide-react";
 import { BUNDLED_SAMPLES, formatDatasetLabel } from "@/lib/datasets/catalog";
@@ -60,39 +60,63 @@ export default function DataSandboxPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
 
+  const requestGenRef = useRef<number>(0);
+
   const runValidation = async (text = payload, fmt = format) => {
+    const gen = ++requestGenRef.current;
     setBusy(true);
     setError(null);
+    setReport(null);
+    setElapsedMs(null);
+
     try {
       const res = await analyzeTrajectoriesWasm(text, { format: fmt });
+      if (gen !== requestGenRef.current) return;
       setReport(res.data);
       setElapsedMs(res.elapsedMs);
     } catch (err) {
+      if (gen !== requestGenRef.current) return;
       setReport(null);
       setElapsedMs(null);
       setError(err instanceof Error ? err.message : "WASM parser failed.");
     } finally {
-      setBusy(false);
+      if (gen === requestGenRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const inspectBundled = async (path: string, name: string, fmt: DatasetFormat) => {
+    const gen = ++requestGenRef.current;
     setBusy(true);
     setError(null);
+    setReport(null);
+    setElapsedMs(null);
     setSourceName(name);
     setFormat(fmt);
+
     try {
       const res = await fetch(path);
       if (!res.ok) throw new Error(`Failed to fetch ${path} (${res.status})`);
       const text = await res.text();
-      setPayload(text.slice(0, 6000) + (text.length > 6000 ? "\n/* ... preview truncated ... */" : ""));
+      if (gen !== requestGenRef.current) return;
+
+      // Store the complete sample text so re-running Parse & Audit always analyzes identical data.
+      setPayload(text);
       const analysis = await analyzeTrajectoriesWasm(text, { format: fmt });
+      if (gen !== requestGenRef.current) return;
+
       setReport(analysis.data);
       setElapsedMs(analysis.elapsedMs);
     } catch (err) {
+      if (gen !== requestGenRef.current) return;
+      setReport(null);
+      setElapsedMs(null);
       setError(err instanceof Error ? err.message : "Failed to inspect sample.");
     } finally {
-      setBusy(false);
+      if (gen === requestGenRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -148,10 +172,13 @@ export default function DataSandboxPage() {
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 rounded-2xl bg-claude-surface border border-white/10 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-white">
+            <label
+              htmlFor="dataset-payload-editor"
+              className="flex items-center gap-2 text-xs font-semibold text-white"
+            >
               <FileText size={15} className="text-claude-accent" />
-              <span>{sourceName}</span>
-            </div>
+              <span>Dataset Payload ({sourceName})</span>
+            </label>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -200,11 +227,13 @@ export default function DataSandboxPage() {
           </div>
 
           <textarea
+            id="dataset-payload-editor"
+            aria-label="Trajectory dataset payload editor"
             value={payload}
             onChange={(e) => setPayload(e.target.value)}
             rows={13}
             spellCheck={false}
-            className="w-full rounded-xl bg-black/50 border border-white/10 p-3 font-mono text-xs text-slate-200 focus:outline-none focus:border-claude-accent"
+            className="w-full rounded-xl bg-black/50 border border-white/10 p-3 font-mono text-base sm:text-xs text-slate-200 focus:outline-none focus:border-claude-accent"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -213,7 +242,7 @@ export default function DataSandboxPage() {
               <select
                 value={format}
                 onChange={(e) => setFormat(e.target.value as DatasetFormat)}
-                className="rounded-lg bg-black/40 border border-white/15 px-2.5 py-1.5 font-mono text-xs text-white"
+                className="rounded-lg bg-black/40 border border-white/15 px-2.5 py-1.5 font-mono text-base sm:text-xs text-white"
               >
                 <option value="auto">Auto-Detect</option>
                 <option value="geo_json">GeoJSON</option>
