@@ -346,10 +346,26 @@ export default function MobilityStudio() {
   };
 
   const clearClosure = () => {
+    const wasBusy = busy;
+    const gen = ++requestGenRef.current;
     setActiveClosureZone(null);
     setClosureImpact(null);
     setClosureMs(null);
     cancelDraw();
+    if (wasBusy && rawInput.trim()) {
+      setBusy(true);
+      void executeAnalysisRun({
+        gen,
+        sampleId: activeSampleId,
+        label: sourceLabel,
+        payload: rawInput,
+        fmt: inputFormat,
+        cfg: config,
+        closureZone: null,
+      });
+    } else {
+      setBusy(false);
+    }
   };
 
   const updateResolution = async (resVal: number) => {

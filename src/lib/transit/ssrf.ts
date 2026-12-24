@@ -1,3 +1,4 @@
+import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
 import https from "node:https";
 import net from "node:net";
@@ -30,14 +31,16 @@ export function isPrivateOrReservedIpv4(host: string): boolean {
   if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return false;
   }
-  const [a, b] = nums;
+  const [a, b, c] = nums;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true; // link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0) return true; // IETF protocol / TEST-NET-1
-  if (a === 198 && (b === 18 || b === 19)) return true; // benchmark range
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24 & 192.0.2.0/24 TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
   if (a >= 224) return true; // multicast/reserved
   return false;
 }
@@ -134,120 +137,191 @@ export function validatePublicFeedUrl(raw: string): UrlValidationResult {
 }
 
 /**
- * Resolves the target hostname, validates EVERY resolved address is public,
- * and pins the TLS/HTTPS connection directly to the validated IP (preventing DNS rebinding),
- * while streaming the response body with a strict incremental byte cap and timeout.
+ * Resolves the target hostname under one total wall-clock deadline (and optional caller abort signal),
+ * validates EVERY resolved address is public, pins the TLS/HTTPS connection directly to the validated IP,
+ * sends Accept-Encoding: identity, rejects redirects, and streams the body under a hard byte budget.
  */
 export async function fetchPinnedPublicHttps(
   url: URL,
-  options: { maxBytes: number; timeoutMs: number },
+  options: { maxBytes: number; timeoutMs: number; signal?: AbortSignal },
 ): Promise<Uint8Array> {
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  let pinnedAddress: string;
-  let pinnedFamily: 4 | 6;
+  const deadlineController = new AbortController();
+  const timeoutErr = new Error("Upstream GTFS-RT request exceeded total timeout.");
 
-  const literalVersion = net.isIP(host);
-  if (literalVersion === 4 || literalVersion === 6) {
-    if (isPrivateOrReservedIp(host)) {
-      throw new SsrfBlockedError("Private, loopback, or reserved IP addresses are blocked.");
+  const onParentAbort = () => {
+    deadlineController.abort(new Error("Upstream GTFS-RT request aborted by caller."));
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      throw new Error("Upstream GTFS-RT request aborted by caller.");
     }
-    pinnedAddress = host;
-    pinnedFamily = literalVersion;
-  } else {
-    const records = await lookup(host, { all: true, verbatim: true });
-    if (records.length === 0) {
-      throw new Error("Upstream hostname did not resolve.");
-    }
-    for (const rec of records) {
-      if (isPrivateOrReservedIp(rec.address)) {
-        throw new SsrfBlockedError("Hostname resolved to a private or reserved IP address.");
-      }
-    }
-    pinnedAddress = records[0].address;
-    pinnedFamily = records[0].family === 6 ? 6 : 4;
+    options.signal.addEventListener("abort", onParentAbort, { once: true });
   }
 
-  return new Promise<Uint8Array>((resolvePromise, rejectPromise) => {
-    let settled = false;
-    const finish = (err: Error | null, data?: Uint8Array) => {
-      if (settled) return;
-      settled = true;
-      if (err) rejectPromise(err);
-      else resolvePromise(data ?? new Uint8Array());
-    };
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort(timeoutErr);
+  }, options.timeoutMs);
 
-    const req = https.request(
-      {
-        protocol: "https:",
-        hostname: url.hostname,
-        port: url.port ? Number(url.port) : 443,
-        path: `${url.pathname}${url.search}`,
-        method: "GET",
-        servername: literalVersion === 0 ? host : undefined,
-        rejectUnauthorized: true,
-        headers: {
-          Host: url.host,
-          Accept: "application/x-protobuf, application/octet-stream",
-          "User-Agent": "CAD-Mob/1.0",
-        },
-        lookup: (_hostname, _opts, cb) => {
-          cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
-        },
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        if (status >= 300 && status < 400) {
-          res.destroy();
-          req.destroy();
-          finish(new SsrfBlockedError("Redirects are disabled for GTFS-RT proxy requests."));
+  const cleanupDeadline = () => {
+    clearTimeout(deadlineTimer);
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onParentAbort);
+    }
+  };
+
+  try {
+    let pinnedAddress: string;
+    let pinnedFamily: 4 | 6;
+
+    const literalVersion = net.isIP(host);
+    if (literalVersion === 4 || literalVersion === 6) {
+      if (isPrivateOrReservedIp(host)) {
+        throw new SsrfBlockedError("Private, loopback, or reserved IP addresses are blocked.");
+      }
+      pinnedAddress = host;
+      pinnedFamily = literalVersion;
+    } else {
+      const records = await new Promise<LookupAddress[]>((res, rej) => {
+        const onAbort = () => {
+          rej(
+            deadlineController.signal.reason instanceof Error
+              ? deadlineController.signal.reason
+              : timeoutErr,
+          );
+        };
+        if (deadlineController.signal.aborted) {
+          onAbort();
           return;
         }
-        if (status < 200 || status >= 300) {
-          res.destroy();
-          req.destroy();
-          finish(new Error(`Upstream HTTP ${status}`));
-          return;
-        }
+        deadlineController.signal.addEventListener("abort", onAbort, { once: true });
+        lookup(host, { all: true, verbatim: true })
+          .then((addrs) => {
+            deadlineController.signal.removeEventListener("abort", onAbort);
+            res(addrs);
+          })
+          .catch((err) => {
+            deadlineController.signal.removeEventListener("abort", onAbort);
+            rej(err);
+          });
+      });
 
-        const contentLengthHeader = res.headers["content-length"];
-        if (contentLengthHeader) {
-          const declared = Number(contentLengthHeader);
-          if (Number.isFinite(declared) && declared > options.maxBytes) {
+      if (records.length === 0) {
+        throw new Error("Upstream hostname did not resolve.");
+      }
+      for (const rec of records) {
+        if (isPrivateOrReservedIp(rec.address)) {
+          throw new SsrfBlockedError("Hostname resolved to a private or reserved IP address.");
+        }
+      }
+      pinnedAddress = records[0].address;
+      pinnedFamily = records[0].family === 6 ? 6 : 4;
+    }
+
+    return await new Promise<Uint8Array>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let activeReq: ReturnType<typeof https.request> | null = null;
+      let activeRes: import("node:http").IncomingMessage | null = null;
+
+      const onAbort = () => {
+        const reason =
+          deadlineController.signal.reason instanceof Error
+            ? deadlineController.signal.reason
+            : timeoutErr;
+        activeRes?.destroy();
+        activeReq?.destroy(reason);
+        finish(reason);
+      };
+
+      const finish = (err: Error | null, data?: Uint8Array) => {
+        if (settled) return;
+        settled = true;
+        deadlineController.signal.removeEventListener("abort", onAbort);
+        if (err) rejectPromise(err);
+        else resolvePromise(data ?? new Uint8Array());
+      };
+
+      if (deadlineController.signal.aborted) {
+        onAbort();
+        return;
+      }
+      deadlineController.signal.addEventListener("abort", onAbort, { once: true });
+
+      const req = https.request(
+        {
+          protocol: "https:",
+          hostname: url.hostname,
+          port: url.port ? Number(url.port) : 443,
+          path: `${url.pathname}${url.search}`,
+          method: "GET",
+          servername: literalVersion === 0 ? host : undefined,
+          rejectUnauthorized: true,
+          headers: {
+            Host: url.host,
+            Accept: "application/x-protobuf, application/octet-stream",
+            "Accept-Encoding": "identity",
+            "User-Agent": "CAD-Mob/1.0",
+          },
+          lookup: (_hostname, _opts, cb) => {
+            cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+          },
+        },
+        (res) => {
+          activeRes = res;
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400) {
             res.destroy();
             req.destroy();
-            finish(new PayloadTooLargeError("Upstream GTFS-RT feed exceeds 5 MiB safety limit."));
+            finish(new SsrfBlockedError("Redirects are disabled for GTFS-RT proxy requests."));
             return;
           }
-        }
-
-        const chunks: Buffer[] = [];
-        let total = 0;
-
-        res.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > options.maxBytes) {
+          if (status < 200 || status >= 300) {
             res.destroy();
             req.destroy();
-            finish(new PayloadTooLargeError("Upstream GTFS-RT feed exceeds 5 MiB safety limit."));
+            finish(new Error(`Upstream HTTP ${status}`));
             return;
           }
-          chunks.push(chunk);
-        });
 
-        res.on("end", () => {
-          if (settled) return;
-          const combined = Buffer.concat(chunks, total);
-          finish(null, new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength));
-        });
+          const contentLengthHeader = res.headers["content-length"];
+          if (contentLengthHeader) {
+            const declared = Number(contentLengthHeader);
+            if (Number.isFinite(declared) && declared > options.maxBytes) {
+              res.destroy();
+              req.destroy();
+              finish(new PayloadTooLargeError("Upstream GTFS-RT feed exceeds 5 MiB safety limit."));
+              return;
+            }
+          }
 
-        res.on("error", (err) => finish(err));
-      },
-    );
+          const chunks: Buffer[] = [];
+          let total = 0;
 
-    req.setTimeout(options.timeoutMs, () => {
-      req.destroy(new Error("Upstream GTFS-RT request timed out."));
+          res.on("data", (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > options.maxBytes) {
+              res.destroy();
+              req.destroy();
+              finish(new PayloadTooLargeError("Upstream GTFS-RT feed exceeds 5 MiB safety limit."));
+              return;
+            }
+            chunks.push(chunk);
+          });
+
+          res.on("end", () => {
+            if (settled) return;
+            const combined = Buffer.concat(chunks, total);
+            finish(null, new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength));
+          });
+
+          res.on("error", (err) => finish(err));
+        },
+      );
+      activeReq = req;
+
+      req.on("error", (err) => finish(err));
+      req.end();
     });
-    req.on("error", (err) => finish(err));
-    req.end();
-  });
+  } finally {
+    cleanupDeadline();
+  }
 }

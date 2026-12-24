@@ -61,7 +61,7 @@ export default function ClaudeNavbar() {
           })}
         </div>
 
-        <div className="hidden md:flex items-center gap-3 shrink-0">
+        <div className="hidden lg:flex items-center gap-3 shrink-0">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-[10px] font-mono uppercase tracking-wider text-emerald-300">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             Local-First WASM

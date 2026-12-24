@@ -330,63 +330,71 @@ fn shortest_perimeter_path(
     let start_candidates = visible_ring_indices(entry, open_ring, clearance_ring);
     let end_candidates = visible_ring_indices(exit, open_ring, clearance_ring);
 
-    let path_cost = |waypoints: &[[f64; 2]]| -> f64 {
-        let mut total = haversine_meters(entry[1], entry[0], waypoints[0][1], waypoints[0][0]);
-        for w in waypoints.windows(2) {
-            total += haversine_meters(w[0][1], w[0][0], w[1][1], w[1][0]);
-        }
-        let last = waypoints[waypoints.len() - 1];
-        total + haversine_meters(last[1], last[0], exit[1], exit[0])
-    };
+    // Precompute CW perimeter prefix sums and anchor distances once per call.
+    let mut prefix = vec![0.0_f64; n + 1];
+    for i in 0..n {
+        let a = clearance_ring[i];
+        let b = clearance_ring[(i + 1) % n];
+        prefix[i + 1] = prefix[i] + haversine_meters(a[1], a[0], b[1], b[0]);
+    }
+    let total_perimeter = prefix[n];
 
-    let mut best_path: Option<Vec<[f64; 2]>> = None;
+    let entry_dists: Vec<f64> = clearance_ring
+        .iter()
+        .map(|v| haversine_meters(entry[1], entry[0], v[1], v[0]))
+        .collect();
+    let exit_dists: Vec<f64> = clearance_ring
+        .iter()
+        .map(|v| haversine_meters(v[1], v[0], exit[1], exit[0]))
+        .collect();
+
+    let mut best: Option<(usize, usize, bool)> = None;
     let mut best_cost = f64::INFINITY;
 
     for &start_idx in &start_candidates {
         for &end_idx in &end_candidates {
-            if start_idx == end_idx {
-                let candidate = vec![clearance_ring[start_idx]];
-                let cost = path_cost(&candidate);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_path = Some(candidate);
+            let (arc_cost, is_cw) = if start_idx == end_idx {
+                (0.0, true)
+            } else {
+                let cw_arc = if end_idx >= start_idx {
+                    prefix[end_idx] - prefix[start_idx]
+                } else {
+                    total_perimeter - (prefix[start_idx] - prefix[end_idx])
+                };
+                let ccw_arc = (total_perimeter - cw_arc).max(0.0);
+                if cw_arc <= ccw_arc {
+                    (cw_arc, true)
+                } else {
+                    (ccw_arc, false)
                 }
-                continue;
-            }
+            };
 
-            let mut cw: Vec<[f64; 2]> = Vec::new();
-            let mut idx = start_idx;
-            loop {
-                cw.push(clearance_ring[idx]);
-                if idx == end_idx {
-                    break;
-                }
-                idx = (idx + 1) % n;
-            }
-            let cw_cost = path_cost(&cw);
-            if cw_cost < best_cost {
-                best_cost = cw_cost;
-                best_path = Some(cw);
-            }
-
-            let mut ccw: Vec<[f64; 2]> = Vec::new();
-            let mut idx = start_idx;
-            loop {
-                ccw.push(clearance_ring[idx]);
-                if idx == end_idx {
-                    break;
-                }
-                idx = (idx + n - 1) % n;
-            }
-            let ccw_cost = path_cost(&ccw);
-            if ccw_cost < best_cost {
-                best_cost = ccw_cost;
-                best_path = Some(ccw);
+            let total = entry_dists[start_idx] + arc_cost + exit_dists[end_idx];
+            if total < best_cost {
+                best_cost = total;
+                best = Some((start_idx, end_idx, is_cw));
             }
         }
     }
 
-    best_path.unwrap_or_else(|| vec![nearest_ring_vertex(entry, clearance_ring)])
+    let Some((start_idx, end_idx, is_cw)) = best else {
+        return vec![nearest_ring_vertex(entry, clearance_ring)];
+    };
+
+    let mut path = Vec::new();
+    let mut idx = start_idx;
+    loop {
+        path.push(clearance_ring[idx]);
+        if idx == end_idx {
+            break;
+        }
+        idx = if is_cw {
+            (idx + 1) % n
+        } else {
+            (idx + n - 1) % n
+        };
+    }
+    path
 }
 
 fn push_dedup(out: &mut Vec<[f64; 2]>, pt: [f64; 2]) {

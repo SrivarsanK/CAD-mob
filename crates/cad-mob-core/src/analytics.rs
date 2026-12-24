@@ -131,8 +131,8 @@ pub(crate) fn clean_trajectories(
         stats.valid_points += kept.len();
 
         let distance_km = total_meters / 1_000.0;
-        let first_ts = kept.iter().find_map(|p| p.timestamp_secs);
-        let last_ts = kept.iter().rev().find_map(|p| p.timestamp_secs);
+        let first_ts = kept.first().and_then(|p| p.timestamp_secs);
+        let last_ts = kept.last().and_then(|p| p.timestamp_secs);
         let duration_secs = match (first_ts, last_ts) {
             (Some(t0), Some(t1)) => t1.checked_sub(t0).filter(|&dt| dt > 0).map(|dt| dt as f64),
             _ => None,

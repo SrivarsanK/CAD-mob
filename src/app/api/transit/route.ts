@@ -69,6 +69,7 @@ export async function GET(request: Request) {
     const payload = await fetchPinnedPublicHttps(targetUrl, {
       maxBytes: MAX_FEED_BYTES,
       timeoutMs: FETCH_TIMEOUT_MS,
+      signal: request.signal,
     });
 
     const wasmBytes = await getServerWasmBytes();

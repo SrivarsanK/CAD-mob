@@ -608,7 +608,7 @@ fn parse_gtfs_stop_times(input: &str) -> Result<Vec<Trajectory>, CadMobError> {
 
 fn normalize_unix_timestamp(raw: i64) -> i64 {
     // Convert millisecond timestamps to seconds when magnitude exceeds year 2286 in seconds.
-    if raw.abs() > 10_000_000_000 {
+    if raw.unsigned_abs() > 10_000_000_000 {
         raw / 1_000
     } else {
         raw

@@ -337,4 +337,33 @@ mod tests {
             .expect("stay centroid cell must be recorded in hotspots");
         assert_eq!(hotspot.stay_count, 1);
     }
+
+    #[test]
+    fn handles_i64_min_timestamp_and_untimed_endpoint_scope_safely() {
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": { "id": "i64-min-ts", "timestamps": [-9223372036854775808, -9223372036854700000] },
+                    "geometry": { "type": "LineString", "coordinates": [[-8.62, 41.15], [-8.619, 41.15]] }
+                },
+                {
+                    "type": "Feature",
+                    "properties": { "id": "untimed-start", "timestamps": [null, 1000, 1060] },
+                    "geometry": { "type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 0.0], [1.001, 0.0]] }
+                }
+            ]
+        }"#;
+        let report = analyze_dataset(geojson, DatasetFormat::GeoJson, &AnalysisConfig::default())
+            .expect("should handle i64::MIN without panic");
+        let untimed_start = report
+            .trips
+            .iter()
+            .find(|t| t.id == "untimed-start")
+            .expect("untimed-start trip retained");
+        assert_eq!(untimed_start.coordinates.len(), 3);
+        assert_eq!(untimed_start.duration_secs, None);
+        assert_eq!(untimed_start.mean_speed_kmh, None);
+    }
 }

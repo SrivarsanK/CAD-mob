@@ -43,6 +43,8 @@ describe("GTFS-RT SSRF protection and API route", () => {
     expect(isPrivateOrReservedIp("::ffff:7f00:1")).toBe(true);
     expect(isPrivateOrReservedIpv6("[::ffff:a00:5]")).toBe(true);
     expect(isPrivateOrReservedIp("fe9a::1")).toBe(true);
+    expect(isPrivateOrReservedIp("192.0.2.1")).toBe(true);
+    expect(isPrivateOrReservedIp("192.0.78.24")).toBe(false);
     expect(isPrivateOrReservedIp("8.8.8.8")).toBe(false);
     expect(isPrivateOrReservedIp("2606:4700:4700::1111")).toBe(false);
   });

@@ -504,12 +504,13 @@ export default function MapLibreViewport({
       buildStaysGeoJson(report),
     );
 
-    if (map.getLayer("carto-dark-layer")) {
-      map.setLayoutProperty(
-        "carto-dark-layer",
-        "visibility",
-        basemapMode === "carto" ? "visible" : "none",
-      );
+    const layerExists = Boolean(map.getLayer("carto-dark-layer"));
+    const wasHidden =
+      layerExists && map.getLayoutProperty("carto-dark-layer", "visibility") === "none";
+
+    // When entering private offline mode, hide CARTO immediately before moving the camera.
+    if (basemapMode === "offline" && layerExists) {
+      map.setLayoutProperty("carto-dark-layer", "visibility", "none");
     }
 
     if (report) {
@@ -522,14 +523,20 @@ export default function MapLibreViewport({
       ) {
         const lonPad = max_lon - min_lon < 1e-5 ? 0.004 : 0;
         const latPad = max_lat - min_lat < 1e-5 ? 0.004 : 0;
+        // When transitioning from private offline canvas back to CARTO tiles, jump synchronously
+        // to the public sample bounds BEFORE showing CARTO so no tiles are requested for the private viewport.
         map.fitBounds(
           [
             [Math.max(-180, min_lon - lonPad), Math.max(-85, min_lat - latPad)],
             [Math.min(180, max_lon + lonPad), Math.min(85, max_lat + latPad)],
           ],
-          { padding: 52, duration: 550, maxZoom: 15 },
+          { padding: 52, duration: wasHidden && basemapMode === "carto" ? 0 : 550, maxZoom: 15 },
         );
       }
+    }
+
+    if (basemapMode === "carto" && layerExists) {
+      map.setLayoutProperty("carto-dark-layer", "visibility", "visible");
     }
   }, [report, closureImpact, basemapMode, mapReady]);
 
