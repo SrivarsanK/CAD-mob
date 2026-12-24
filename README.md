@@ -1,128 +1,100 @@
-# CAD-Mob: AI Mobility Intelligence
+# CAD-Mob
 
-![CAD-Mob Banner](https://img.shields.io/badge/Architecture-Multi--Service%20ML-blueviolet?style=for-the-badge)
-![Next.js](https://img.shields.io/badge/Frontend-Next.js%2016-black?style=for-the-badge&logo=next.js)
-![Express](https://img.shields.io/badge/Gateway-Express.js-lightgrey?style=for-the-badge&logo=express)
-![Python](https://img.shields.io/badge/ML--Core-FastAPI%20%2F%20PyTorch-yellow?style=for-the-badge&logo=python)
+**Local-First, Rust/WebAssembly Open Urban Mobility & Trajectory Analytics Studio.**
 
-**CAD-Mob** is a high-performance, production-ready mobility intelligence platform. It transforms raw urban data into actionable insights through a multi-service architecture that bridges generative diffusion models, causal reasoning, and real-time telemetry.
+CAD-Mob is a privacy-first, `$0/mo` browser workbench for urban mobility researchers, transit engineers, and civic-tech analysts. Drop raw GPS trajectory files directly into your browser and compute cleaned Haversine kinematics, H3 spatial hexagon aggregation, origin-destination (OD) matrices, corridor flow volumes, dwell stay-points, and deterministic zone-closure detour impact in pure Rust compiled to `wasm32-unknown-unknown`.
 
----
-
-## 🏗️ System Architecture
-
-CAD-Mob operates as a distributed system of three primary services, orchestrated via Docker.
-
-```mermaid
-graph TD
-    A[Studio UI - Next.js] <--> B[API Gateway - Express]
-    B <--> C[ML Core - FastAPI]
-    B --> D[GTFS-RT Streams]
-    C --> E[(Dataset: Porto/T-Drive)]
-    C --> F[PyTorch Models]
-```
-
-| Tier | Component | Technology | Role |
-| :--- | :--- | :--- | :--- |
-| **Frontend** | Studio UI | Next.js 16 (Turbopack) | 3D Visualization, Interventional Control |
-| **Gateway** | API Bridge | Express.js | GTFS-RT Ingestion, Auth, API Proxy |
-| **Pillars** | Intel Core | Python (FastAPI) | ProDiff (Gen), AgentMove (Reason), Causal SCM |
-| **Sandbox** | Model Training | PyTorch / CUDA | GPU-accelerated refinement |
+All trajectory parsing and spatial analytics run locally inside your browser tab with **zero backend uploads** and **zero fabricated ML outputs**.
 
 ---
 
-## 🚀 Key Pillars of Intelligence
+## v1.0 Architecture Pivot (Transparency Note)
 
-### 1. ProDiff Predictor (Generative Mobility)
-Utilizes iterative denoising logic (Reverse Diffusion) implemented in NumPy and PyTorch to synthesize highly realistic mobility trajectories based on probabilistic urban constraints.
-
-### 2. Causal SCM Head (Urban Interventions)
-Implements Structural Causal Models (SCM) using `dowhy` to estimate the absolute effect of urban interventions (e.g., "What happens if we close this road?") rather than just predicting correlations.
-
-### 3. AgentMove Reasoning
-A cognitive head that models user behavioral history and routine patterns to reason about semantic transitions within the mobility web.
-
-### 4. Real-Time Ingestion (GTFS-RT)
-Native support for high-temporal resolution transit telemetry, streaming live vehicle positions and service alerts into the latent representation.
-
----
-
-## 📂 Project Structure
+Earlier prototype commits on this repository included speculative Python/Express service stubs (`prodiff.py`, `causal.py`, `agentmove.py`), missing parser imports, and static placeholder dashboard counters. In **v1.0**, every stubbed ML module, broken backend container, and hardcoded vanity metric was deleted and replaced with a verified, deterministic Rust analytics core:
 
 ```text
-CAD-mob/
-├── api/                # Python ML Core (FastAPI)
-│   ├── main.py         # Entry point for ML services
-│   └── models/         # Model architectures (ProDiff, SCM)
-├── server/             # Express.js Gateway (TypeScript)
-│   ├── src/            # GTFS parsers and API Proxy logic
-│   └── package.json    # Backend scripts
-├── src/                # Frontend (Next.js 16)
-│   ├── app/            # Pages: Dashboard, 3D Map, City Analytics
-│   ├── components/     # UI: 3D Renderers, Layouts, shadcn/ui
-│   ├── lib/            # Logic: Causal logic, Diffusion sampling
-│   └── styles/         # Modern CSS (Tailwind 4)
-├── infra/              # Containerization (Dockerfiles)
-├── data/               # Datasets (Porto Taxi, T-Drive TXT)
-├── models/             # Binary model weights (.pth)
-├── public/             # Static assets
-├── docker-compose.yml  # Full-stack orchestration
-└── requirements.txt    # ML dependencies (PyTorch, DoWhy)
++-------------------------------------------------------------------------+
+| Next.js 16 + React 19 + MapLibre GL Studio UI (Static / Vercel, $0/mo)  |
+|  - /         Overview & honest architecture documentation               |
+|  - /studio   Interactive MapLibre GL map (Carto Dark Matter / OSM),     |
+|              H3 hex hotspots, corridors, stays, zone-closure drawing,   |
+|              and GeoJSON / OD CSV / JSON report exports                 |
+|  - /data     Local dataset format sandbox & cleaning audit diagnostics  |
+|  - /transit  SSRF-guarded public GTFS-RT protobuf feed inspector        |
++-------------------------------+-----------------------------------------+
+                                | Single batched JSON/binary buffer call
+                                v
++-------------------------------------------------------------------------+
+| crates/cad-mob-wasm -> public/wasm/cad_mob_wasm.wasm (wasm32, 0 imports)|
+|   wraps crates/cad-mob-core (#![forbid(unsafe_code)])                   |
+|   - Parsers: GeoJSON, Porto Taxi CSV, Beijing T-Drive, GTFS shapes/stops|
+|   - Cleaner: WGS-84 range, monotonic timestamps, Haversine speed filter |
+|   - Spatial: pure-Rust h3o (Res 5-10) OD matrix, corridors, hotspots    |
+|   - Stays:   sliding-window dwell clustering (radius + min duration)    |
+|   - Closure: exact segment-polygon intersection + geometric perimeter   |
+|              detour routing + corridor traversal redistribution         |
+|   - GTFS-RT: safe zero-dependency protobuf wire decoder (no protobufjs) |
++-------------------------------------------------------------------------+
 ```
 
 ---
 
-## 🛠️ Getting Started
+## Supported Formats
+
+| Format | Schema & Auto-Detection |
+|---|---|
+| **GeoJSON** | `FeatureCollection`, `Feature`, `LineString`, or `MultiLineString` with optional `properties.timestamps` or `start_time` + `interval_secs` |
+| **Porto Taxi CSV** | ECML/PKDD schema (`TRIP_ID`, `TIMESTAMP`, `MISSING_DATA`, `POLYLINE` JSON `[[lon,lat],...]`, 15-second GPS epoch) |
+| **T-Drive CSV / TXT** | Microsoft Research schema (`taxi_id,timestamp,lon,lat`, with or without headers; auto-splits trips across >30 min gaps) |
+| **GTFS `shapes.txt`** | Standard `shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence` ordered numerically |
+| **GTFS `stop_times.txt`** | Joined `trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_lat,stop_lon` supporting post-midnight service hours (`>= 24:00:00`) |
+| **GTFS-Realtime `.pb`** | Binary `FeedMessage` vehicle positions and trip updates decoded inside Rust WASM via `/api/transit` |
+
+Bundled compact open-format benchmark samples live under `public/samples/` (`porto-taxi-sample.csv`, `tdrive-beijing-sample.txt`, `manhattan-corridors.geojson`, `boston-gtfs-shapes.txt`) so every view works out of the box with zero API keys or databases.
+
+---
+
+## Local Development
 
 ### Prerequisites
-- [Docker](https://www.docker.com/) & Docker Compose
-- [Node.js](https://nodejs.org/) (for local frontend development)
-- [Python 3.10+](https://www.python.org/) (for local ML dev)
 
-### Quick Start (Recommended)
-Launch the entire ecosystem with a single command:
+- **Rust 1.97+** with `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
+- **Node.js 22+** and `npm`
+
+### Build & Run
 
 ```bash
-docker-compose up --build
-```
+# 1. Verify Rust core & compile WebAssembly binary
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+npm run wasm:build
 
-### Access Points
-- **Studio UI**: `http://localhost:3000`
-- **Express Gateway**: `http://localhost:8000`
-- **Python ML Core**: `http://localhost:8001`
+# 2. Install web dependencies & verify frontend
+npm ci
+npm run typecheck
+npm run lint
+npm test
+npm run build
 
----
-
-## 🧪 Development & Testing
-
-### Frontend (Next.js)
-```bash
-npm install
+# 3. Start local server
 npm run dev
 ```
 
-### Server (Express)
-```bash
-cd server
-npm install
-npm run dev
-```
-
-### ML Testing
-The project uses **Vitest** for frontend testing and standard mocking for Python core services.
-```bash
-npm run test        # Run Unit Tests
-npm run test:ui     # Open Vitest UI
-```
+Visit `http://localhost:3000/studio` to load bundled samples or drag-and-drop your own trajectory files.
 
 ---
 
-## 🔮 Roadmap
-- [ ] **Model Weights**: Train ProDiff U-Net on GPUs and swap `models/prodiff_latest.pth`.
-- [ ] **Causal Discovery**: Automate DAG generation from Porto data using `causal-learn`.
-- [ ] **Kubernetes**: Scale using the `deployment-pro` guidelines in `infra/`.
+## Security & Hosting ($0/mo)
+
+- **Zero backend trajectory storage:** User files never leave the browser.
+- **Memory safety:** `crates/cad-mob-core` enforces `#![forbid(unsafe_code)]`; `crates/cad-mob-wasm` isolates FFI linear-memory helpers with `#![deny(unsafe_op_in_unsafe_fn)]` and zero WASM host imports.
+- **SSRF protection on `/api/transit`:** Custom feed URLs require `https://`, disable redirects (`redirect: "error"`), enforce a 5 MiB size limit and 8s timeout, and block loopback, RFC1918, link-local (`169.254.169.254`), IPv6 private, numeric IP encodings, and embedded credentials.
+- **Keyless basemaps:** MapLibre GL uses CartoDB Dark Matter / OpenStreetMap raster tiles (no Mapbox token required).
+- **Zero-cost deployment:** Ready for Vercel (`vercel.json` included) with zero database or GPU costs.
 
 ---
 
-## 📄 License
-This project is licensed under the MIT License - see the LICENSE file for details.
+## License
+
+MIT

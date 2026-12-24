@@ -1,10 +1,8 @@
 import type { Metadata } from "next";
-import { Inter, Outfit } from "next/font/google"; // Import only available fonts
+import { Inter, Outfit } from "next/font/google";
+import "maplibre-gl/dist/maplibre-gl.css";
 import "./globals.css";
 import ClaudeNavbar from "@/components/layout/v2/ClaudeNavbar";
-// Sidebar is kept but might be visually redundant with new navbar, will refine later
-import Sidebar from "@/components/layout/Sidebar";
-
 
 const inter = Inter({
   variable: "--font-inter",
@@ -17,8 +15,9 @@ const outfit = Outfit({
 });
 
 export const metadata: Metadata = {
-  title: "CAD-Mob Mobility Forecasting",
-  description: "Predicting the Flow of the Future",
+  title: "CAD-Mob | Local-First Rust WASM Urban Mobility Studio",
+  description:
+    "Client-side urban trajectory analytics, H3 origin-destination matrices, corridor flows, GTFS-RT decoding, and deterministic zone-closure detour impact powered by Rust WebAssembly.",
 };
 
 export default function RootLayout({
@@ -27,21 +26,13 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html lang="en" className="dark">
       <body
-        className={`${inter.variable} ${outfit.variable} antialiased selection:bg-purple-500/30 selection:text-white`}
+        className={`${inter.variable} ${outfit.variable} antialiased selection:bg-purple-500/30 selection:text-white bg-[#0a0b0f] text-white`}
       >
-
         <div className="mesh-gradient-bg" />
-
-        {/* Static Shell */}
         <ClaudeNavbar />
-        {/* <Sidebar /> Hidden for v2 overhaul to focus on clean horizontal nav */}
-
-
-        <main className="relative w-full h-full">
-          {children}
-        </main>
+        <div className="relative w-full min-h-screen">{children}</div>
       </body>
     </html>
   );
