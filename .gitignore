@@ -37,6 +37,9 @@ raw_data/
 *.weights
 osm_data/
 
+# Generated map worker copied from node_modules/maplibre-gl
+public/maplibre/
+
 # OS & Logs
 .DS_Store
 Thumbs.db

@@ -44,3 +44,32 @@ h6 {
 .maplibregl-popup-tip {
   border-top-color: #12141c !important;
 }
+
+.maplibregl-popup-anchor-top .maplibregl-popup-tip,
+.maplibregl-popup-anchor-top-left .maplibregl-popup-tip,
+.maplibregl-popup-anchor-top-right .maplibregl-popup-tip {
+  border-bottom-color: #12141c !important;
+}
+
+.maplibregl-popup-anchor-left .maplibregl-popup-tip {
+  border-right-color: #12141c !important;
+}
+
+.maplibregl-popup-anchor-right .maplibregl-popup-tip {
+  border-left-color: #12141c !important;
+}
+
+.maplibregl-ctrl-attrib.maplibregl-compact {
+  background: rgba(13, 16, 24, 0.82) !important;
+  color: #cbd5e1 !important;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px);
+}
+
+.maplibregl-ctrl-attrib a {
+  color: #e2e8f0 !important;
+}
+
+.maplibregl-ctrl-attrib-button {
+  filter: invert(1) brightness(1.4);
+}

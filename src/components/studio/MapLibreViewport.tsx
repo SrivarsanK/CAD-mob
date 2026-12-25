@@ -1,11 +1,32 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as maplibregl from "maplibre-gl";
+import {
+  BasemapSwitcher,
+  MapCameraControls,
+  MapLegendShell,
+  MapStatusPill,
+  MapWebGLFallback,
+} from "@/components/map/MapHudControls";
+import { useResilientMap } from "@/components/map/useResilientMap";
+import { type BasemapId, getOverlayPalette } from "@/lib/map/basemaps";
+import {
+  boundsKey,
+  buildClosureGeoJson,
+  buildCorridorsGeoJson,
+  buildDetoursGeoJson,
+  buildDraftGeoJson,
+  buildHotspotsGeoJson,
+  buildStaysGeoJson,
+  buildTripsGeoJson,
+  computeReportBounds,
+  type DrawMode,
+  emptyFeatureCollection,
+} from "@/lib/map/geometry";
 import type { AnalysisReport, ClosureImpactReport, ClosureZone } from "@/lib/wasm/types";
 
-export type DrawMode = "idle" | "bbox" | "polygon";
-export type BasemapMode = "carto" | "offline";
+export type { DrawMode };
 
 export interface LayerVisibility {
   trips: boolean;
@@ -19,203 +40,235 @@ interface MapLibreViewportProps {
   report: AnalysisReport | null;
   closureImpact: ClosureImpactReport | null;
   layers: LayerVisibility;
-  basemapMode: BasemapMode;
+  basemapId: BasemapId;
+  ownershipEpoch?: number;
+  onBasemapChange: (id: BasemapId) => void;
+  onResolvedProviderChange?: (providerName: string, isFallback: boolean) => void;
   drawMode: DrawMode;
   drawSessionId: number;
   onCompleteClosure: (zone: ClosureZone) => void;
   onCancelDraw: () => void;
 }
 
-const DARK_RASTER_STYLE: maplibregl.StyleSpecification = {
-  version: 8,
-  sources: {
-    "carto-dark": {
-      type: "raster",
-      tiles: [
-        "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png",
-        "https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png",
-        "https://c.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png",
-      ],
-      tileSize: 256,
-      attribution: "&copy; OpenStreetMap contributors &copy; CARTO",
-    },
-  },
-  layers: [
-    {
-      id: "carto-dark-layer",
-      type: "raster",
-      source: "carto-dark",
-      minzoom: 0,
-      maxzoom: 19,
-    },
-  ],
-};
+const STUDIO_INTERACTIVE_LAYERS = ["stays-circle", "corridors-line", "hotspots-fill"] as const;
 
-function emptyFc(): GeoJSON.FeatureCollection {
-  return { type: "FeatureCollection", features: [] };
-}
+function registerStudioLayers(map: maplibregl.Map, basemapId: BasemapId): void {
+  const palette = getOverlayPalette(basemapId);
 
-function buildHotspotsGeoJson(report: AnalysisReport | null): GeoJSON.FeatureCollection {
-  if (!report) return emptyFc();
-  return {
-    type: "FeatureCollection",
-    features: report.hotspots.map((cell) => ({
-      type: "Feature",
-      properties: {
-        cell_id: cell.cell_id,
-        density_score: cell.density_score,
-        point_count: cell.point_count,
-        trip_count: cell.trip_count,
-        stay_count: cell.stay_count,
-      },
-      geometry: {
-        type: "Polygon",
-        coordinates: [cell.boundary],
-      },
-    })),
+  const ensureSource = (id: string) => {
+    if (!map.getSource(id)) {
+      map.addSource(id, { type: "geojson", data: emptyFeatureCollection() });
+    }
   };
-}
 
-function buildCorridorsGeoJson(report: AnalysisReport | null): GeoJSON.FeatureCollection {
-  if (!report) return emptyFc();
-  const maxTrav = Math.max(...report.corridors.map((c) => c.traversals), 1);
-  return {
-    type: "FeatureCollection",
-    features: report.corridors.map((c) => ({
-      type: "Feature",
-      properties: {
-        from_cell: c.from_cell,
-        to_cell: c.to_cell,
-        traversals: c.traversals,
-        weight: Math.max(1.5, (c.traversals / maxTrav) * 6),
-      },
-      geometry: {
-        type: "LineString",
-        coordinates: [c.from_center, c.to_center],
-      },
-    })),
-  };
-}
+  ensureSource("hotspots");
+  ensureSource("corridors");
+  ensureSource("trips");
+  ensureSource("stays");
+  ensureSource("closure-zone");
+  ensureSource("detours");
+  ensureSource("draft-draw");
 
-function buildTripsGeoJson(
-  report: AnalysisReport | null,
-  closureImpact: ClosureImpactReport | null,
-): GeoJSON.FeatureCollection {
-  if (!report) return emptyFc();
-  const affectedSet = new Set(closureImpact?.affected_trip_ids ?? []);
-  return {
-    type: "FeatureCollection",
-    features: report.trips.map((trip) => ({
-      type: "Feature",
-      properties: {
-        id: trip.id,
-        distance_km: trip.distance_km,
-        affected: affectedSet.has(trip.id) ? 1 : 0,
-      },
-      geometry: {
-        type: "LineString",
-        coordinates: trip.coordinates,
-      },
-    })),
-  };
-}
-
-function buildStaysGeoJson(report: AnalysisReport | null): GeoJSON.FeatureCollection {
-  if (!report) return emptyFc();
-  return {
-    type: "FeatureCollection",
-    features: report.stay_points.map((s) => ({
-      type: "Feature",
-      properties: {
-        trip_id: s.trip_id,
-        duration_secs: s.duration_secs,
-        point_count: s.point_count,
-        cell_id: s.cell_id,
-      },
-      geometry: {
-        type: "Point",
-        coordinates: [s.lon, s.lat],
-      },
-    })),
-  };
-}
-
-function buildClosureGeoJson(closureImpact: ClosureImpactReport | null): GeoJSON.FeatureCollection {
-  if (!closureImpact || closureImpact.zone_polygon.length < 4) return emptyFc();
-  return {
-    type: "FeatureCollection",
-    features: [
-      {
-        type: "Feature",
-        properties: {
-          affected_trips: closureImpact.affected_trips,
-        },
-        geometry: {
-          type: "Polygon",
-          coordinates: [closureImpact.zone_polygon],
-        },
-      },
-    ],
-  };
-}
-
-function buildDetoursGeoJson(closureImpact: ClosureImpactReport | null): GeoJSON.FeatureCollection {
-  if (!closureImpact) return emptyFc();
-  return {
-    type: "FeatureCollection",
-    features: closureImpact.detoured_trips.map((t) => ({
-      type: "Feature",
-      properties: {
-        id: t.id,
-        detour_delta_km: t.detour_delta_km,
-      },
-      geometry: {
-        type: "LineString",
-        coordinates: t.detoured_coordinates,
-      },
-    })),
-  };
-}
-
-function buildDraftGeoJson(points: [number, number][], mode: DrawMode): GeoJSON.FeatureCollection {
-  if (points.length === 0 || mode === "idle") return emptyFc();
-  const features: GeoJSON.Feature[] = points.map((pt, i) => ({
-    type: "Feature",
-    properties: { idx: i },
-    geometry: { type: "Point", coordinates: pt },
-  }));
-
-  if (mode === "polygon" && points.length >= 2) {
-    features.push({
-      type: "Feature",
-      properties: {},
-      geometry: {
-        type: "LineString",
-        coordinates: points.length >= 3 ? [...points, points[0]] : points,
+  if (!map.getLayer("hotspots-fill")) {
+    map.addLayer({
+      id: "hotspots-fill",
+      type: "fill",
+      source: "hotspots",
+      paint: {
+        "fill-color": [
+          "interpolate",
+          ["linear"],
+          ["get", "density_score"],
+          ...palette.hotspotFillStops,
+        ],
+        "fill-opacity": palette.hotspotFillOpacity,
       },
     });
   }
-  return { type: "FeatureCollection", features };
+
+  if (!map.getLayer("hotspots-line")) {
+    map.addLayer({
+      id: "hotspots-line",
+      type: "line",
+      source: "hotspots",
+      paint: {
+        "line-color": palette.hotspotLineColor,
+        "line-width": 1.15,
+        "line-opacity": palette.hotspotLineOpacity,
+      },
+    });
+  }
+
+  if (!map.getLayer("trips-casing")) {
+    map.addLayer({
+      id: "trips-casing",
+      type: "line",
+      source: "trips",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": palette.tripCasingColor,
+        "line-width": ["case", ["==", ["get", "affected"], 1], 4.2, 3],
+        "line-opacity": palette.tripCasingOpacity,
+      },
+    });
+  }
+
+  if (!map.getLayer("trips-line")) {
+    map.addLayer({
+      id: "trips-line",
+      type: "line",
+      source: "trips",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": [
+          "case",
+          ["==", ["get", "affected"], 1],
+          palette.tripAffectedColor,
+          palette.tripLineColor,
+        ],
+        "line-width": ["case", ["==", ["get", "affected"], 1], 2.6, 1.75],
+        "line-opacity": [
+          "case",
+          ["==", ["get", "affected"], 1],
+          palette.tripAffectedOpacity,
+          palette.tripLineOpacity,
+        ],
+      },
+    });
+  }
+
+  if (!map.getLayer("corridors-casing")) {
+    map.addLayer({
+      id: "corridors-casing",
+      type: "line",
+      source: "corridors",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": palette.corridorCasingColor,
+        "line-width": ["+", ["get", "weight"], 2.2],
+        "line-opacity": palette.corridorCasingOpacity,
+      },
+    });
+  }
+
+  if (!map.getLayer("corridors-line")) {
+    map.addLayer({
+      id: "corridors-line",
+      type: "line",
+      source: "corridors",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": palette.corridorLineColor,
+        "line-width": ["get", "weight"],
+        "line-opacity": palette.corridorLineOpacity,
+      },
+    });
+  }
+
+  if (!map.getLayer("detours-line")) {
+    map.addLayer({
+      id: "detours-line",
+      type: "line",
+      source: "detours",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": palette.detourLineColor,
+        "line-width": 2.8,
+        "line-dasharray": [2.2, 1.4],
+        "line-opacity": 0.94,
+      },
+    });
+  }
+
+  if (!map.getLayer("stays-circle")) {
+    map.addLayer({
+      id: "stays-circle",
+      type: "circle",
+      source: "stays",
+      paint: {
+        "circle-radius": 5.5,
+        "circle-color": palette.stayFillColor,
+        "circle-stroke-color": palette.stayStrokeColor,
+        "circle-stroke-width": 1.8,
+        "circle-opacity": 0.95,
+      },
+    });
+  }
+
+  if (!map.getLayer("closure-fill")) {
+    map.addLayer({
+      id: "closure-fill",
+      type: "fill",
+      source: "closure-zone",
+      paint: {
+        "fill-color": palette.closureFillColor,
+        "fill-opacity": palette.closureFillOpacity,
+      },
+    });
+  }
+
+  if (!map.getLayer("closure-outline")) {
+    map.addLayer({
+      id: "closure-outline",
+      type: "line",
+      source: "closure-zone",
+      paint: {
+        "line-color": palette.closureOutlineColor,
+        "line-width": 2.6,
+        "line-dasharray": [3, 2],
+      },
+    });
+  }
+
+  if (!map.getLayer("draft-line")) {
+    map.addLayer({
+      id: "draft-line",
+      type: "line",
+      source: "draft-draw",
+      filter: ["==", ["geometry-type"], "LineString"],
+      paint: {
+        "line-color": palette.draftColor,
+        "line-width": 2.2,
+        "line-dasharray": [2, 2],
+      },
+    });
+  }
+
+  if (!map.getLayer("draft-points")) {
+    map.addLayer({
+      id: "draft-points",
+      type: "circle",
+      source: "draft-draw",
+      filter: ["==", ["geometry-type"], "Point"],
+      paint: {
+        "circle-radius": 6,
+        "circle-color": palette.draftColor,
+        "circle-stroke-color": palette.draftPointStroke,
+        "circle-stroke-width": 2,
+      },
+    });
+  }
 }
 
 export default function MapLibreViewport({
   report,
   closureImpact,
   layers,
-  basemapMode,
+  basemapId,
+  ownershipEpoch = 0,
+  onBasemapChange,
+  onResolvedProviderChange,
   drawMode,
   drawSessionId,
   onCompleteClosure,
   onCancelDraw,
 }: MapLibreViewportProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<maplibregl.Map | null>(null);
-  const [mapReady, setMapReady] = useState(false);
   const [draftState, setDraftState] = useState<{
     sessionId: number;
     mode: DrawMode;
     points: [number, number][];
   }>({ sessionId: 0, mode: "idle", points: [] });
+
   const draftPoints = useMemo(
     () =>
       drawMode === "idle" ||
@@ -225,10 +278,16 @@ export default function MapLibreViewport({
         : draftState.points,
     [drawMode, drawSessionId, draftState],
   );
+
+  const reportBounds = useMemo(() => computeReportBounds(report), [report]);
+  const currentBoundsKey = useMemo(() => boundsKey(reportBounds), [reportBounds]);
+  const lastFittedBoundsKeyRef = useRef<string>("");
+
   const drawModeRef = useRef<DrawMode>(drawMode);
   const drawSessionRef = useRef<number>(drawSessionId);
   const draftPointsRef = useRef<[number, number][]>(draftPoints);
   const onCompleteRef = useRef(onCompleteClosure);
+  const activePopupRef = useRef<maplibregl.Popup | null>(null);
 
   useEffect(() => {
     drawModeRef.current = drawMode;
@@ -243,200 +302,63 @@ export default function MapLibreViewport({
     onCompleteRef.current = onCompleteClosure;
   }, [onCompleteClosure]);
 
-  // Initialize MapLibre GL once
+  const handleStyleReady = useCallback((map: maplibregl.Map, activeBasemap: BasemapId) => {
+    registerStudioLayers(map, activeBasemap);
+  }, []);
+
+  const {
+    containerRef,
+    mapRef,
+    styleRevision,
+    isStyleSynced,
+    isLoadingStyle,
+    webglUnavailable,
+    resolved,
+    zoomIn,
+    zoomOut,
+    fitData,
+    resetView,
+  } = useResilientMap({
+    basemapId,
+    initialCenter: [-8.615, 41.152],
+    initialZoom: 12.2,
+    dataBounds: reportBounds,
+    ownershipEpoch,
+    onStyleReady: handleStyleReady,
+  });
+
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    onResolvedProviderChange?.(resolved.provider.name, resolved.isFallback);
+  }, [onResolvedProviderChange, resolved.provider.name, resolved.isFallback]);
 
-    const map = new maplibregl.Map({
-      container: containerRef.current,
-      style: DARK_RASTER_STYLE,
-      center: [-8.615, 41.152],
-      zoom: 12.2,
-      attributionControl: false,
-    });
-    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
-    map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-left");
+  // Attach interactive click popups and draw-mode handlers once map instance exists
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || styleRevision === 0) return;
 
-    map.on("load", () => {
-      map.addSource("hotspots", { type: "geojson", data: emptyFc() });
-      map.addSource("corridors", { type: "geojson", data: emptyFc() });
-      map.addSource("trips", { type: "geojson", data: emptyFc() });
-      map.addSource("stays", { type: "geojson", data: emptyFc() });
-      map.addSource("closure-zone", { type: "geojson", data: emptyFc() });
-      map.addSource("detours", { type: "geojson", data: emptyFc() });
-      map.addSource("draft-draw", { type: "geojson", data: emptyFc() });
+    const showPopup = (lngLat: maplibregl.LngLatLike, titleText: string, lines: string[], accentClass: string) => {
+      activePopupRef.current?.remove();
+      const popupEl = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = `font-semibold ${accentClass} mb-1`;
+      title.textContent = titleText;
+      popupEl.append(title);
+      for (const line of lines) {
+        const row = document.createElement("div");
+        row.className = "font-mono text-[11px] text-slate-300";
+        row.textContent = line;
+        popupEl.append(row);
+      }
+      activePopupRef.current = new maplibregl.Popup({ closeButton: false, maxWidth: "260px" })
+        .setLngLat(lngLat)
+        .setDOMContent(popupEl)
+        .addTo(map);
+    };
 
-      // 1. H3 Hotspots fill & outline
-      map.addLayer({
-        id: "hotspots-fill",
-        type: "fill",
-        source: "hotspots",
-        paint: {
-          "fill-color": [
-            "interpolate",
-            ["linear"],
-            ["get", "density_score"],
-            0,
-            "#1e1b4b",
-            35,
-            "#4c1d95",
-            70,
-            "#6d4aff",
-            100,
-            "#38bdf8",
-          ],
-          "fill-opacity": 0.34,
-        },
-      });
-      map.addLayer({
-        id: "hotspots-line",
-        type: "line",
-        source: "hotspots",
-        paint: {
-          "line-color": "#a78bfa",
-          "line-width": 1,
-          "line-opacity": 0.45,
-        },
-      });
+    const handleMapClick = (ev: maplibregl.MapMouseEvent) => {
+      const mode = drawModeRef.current;
 
-      // 2. Corridor flows
-      map.addLayer({
-        id: "corridors-line",
-        type: "line",
-        source: "corridors",
-        paint: {
-          "line-color": "#22d3ee",
-          "line-width": ["get", "weight"],
-          "line-opacity": 0.6,
-        },
-      });
-
-      // 3. Trajectories (unaffected vs closure-affected)
-      map.addLayer({
-        id: "trips-line",
-        type: "line",
-        source: "trips",
-        paint: {
-          "line-color": [
-            "case",
-            ["==", ["get", "affected"], 1],
-            "#fb7185",
-            "#818cf8",
-          ],
-          "line-width": [
-            "case",
-            ["==", ["get", "affected"], 1],
-            2.4,
-            1.6,
-          ],
-          "line-opacity": [
-            "case",
-            ["==", ["get", "affected"], 1],
-            0.82,
-            0.48,
-          ],
-        },
-      });
-
-      // 4. Detoured trajectories
-      map.addLayer({
-        id: "detours-line",
-        type: "line",
-        source: "detours",
-        paint: {
-          "line-color": "#34d399",
-          "line-width": 2.6,
-          "line-dasharray": [2, 1.2],
-          "line-opacity": 0.92,
-        },
-      });
-
-      // 5. Stay points
-      map.addLayer({
-        id: "stays-circle",
-        type: "circle",
-        source: "stays",
-        paint: {
-          "circle-radius": 5,
-          "circle-color": "#fbbf24",
-          "circle-stroke-color": "#0a0b0f",
-          "circle-stroke-width": 1.5,
-          "circle-opacity": 0.92,
-        },
-      });
-
-      // 6. Closure zone polygon
-      map.addLayer({
-        id: "closure-fill",
-        type: "fill",
-        source: "closure-zone",
-        paint: {
-          "fill-color": "#ef4444",
-          "fill-opacity": 0.28,
-        },
-      });
-      map.addLayer({
-        id: "closure-outline",
-        type: "line",
-        source: "closure-zone",
-        paint: {
-          "line-color": "#f87171",
-          "line-width": 2.5,
-          "line-dasharray": [3, 2],
-        },
-      });
-
-      // 7. Draft draw vertices & outline
-      map.addLayer({
-        id: "draft-line",
-        type: "line",
-        source: "draft-draw",
-        filter: ["==", ["geometry-type"], "LineString"],
-        paint: {
-          "line-color": "#f97316",
-          "line-width": 2,
-          "line-dasharray": [2, 2],
-        },
-      });
-      map.addLayer({
-        id: "draft-points",
-        type: "circle",
-        source: "draft-draw",
-        filter: ["==", ["geometry-type"], "Point"],
-        paint: {
-          "circle-radius": 6,
-          "circle-color": "#f97316",
-          "circle-stroke-color": "#ffffff",
-          "circle-stroke-width": 2,
-        },
-      });
-
-      // Stay-point popup on click when idle
-      map.on("click", "stays-circle", (ev: maplibregl.MapLayerMouseEvent) => {
-        if (drawModeRef.current !== "idle") return;
-        const feature = ev.features?.[0];
-        if (!feature || feature.geometry.type !== "Point") return;
-        const props = feature.properties as Record<string, string | number>;
-        const coords = feature.geometry.coordinates as [number, number];
-        const popupEl = document.createElement("div");
-        popupEl.innerHTML = "";
-        const title = document.createElement("div");
-        title.className = "font-semibold text-amber-300 mb-1";
-        title.textContent = `Stay-Point (${String(props.trip_id ?? "")})`;
-        const detail = document.createElement("div");
-        detail.className = "font-mono text-[11px] text-slate-300";
-        detail.textContent = `Dwell: ${String(props.duration_secs ?? 0)}s | Points: ${String(props.point_count ?? 0)}`;
-        const cell = document.createElement("div");
-        cell.className = "font-mono text-[10px] text-slate-400 mt-0.5";
-        cell.textContent = `H3: ${String(props.cell_id ?? "")}`;
-        popupEl.append(title, detail, cell);
-        new maplibregl.Popup({ closeButton: false }).setLngLat(coords).setDOMContent(popupEl).addTo(map);
-      });
-
-      // Interactive closure zone drawing
-      map.on("click", (ev: maplibregl.MapMouseEvent) => {
-        const mode = drawModeRef.current;
-        if (mode === "idle") return;
+      if (mode !== "idle") {
         const pt: [number, number] = [
           Number(ev.lngLat.lng.toFixed(6)),
           Number(ev.lngLat.lat.toFixed(6)),
@@ -466,30 +388,92 @@ export default function MapLibreViewport({
             points: prev.mode === "polygon" && prev.sessionId === sid ? [...prev.points, pt] : [pt],
           }));
         }
-      });
+        return;
+      }
 
-      setMapReady(true);
-    });
+      const presentLayers = STUDIO_INTERACTIVE_LAYERS.filter((id) => Boolean(map.getLayer(id)));
+      if (presentLayers.length === 0) return;
 
-    mapRef.current = map;
+      const features = map.queryRenderedFeatures(ev.point, { layers: presentLayers });
+      const top = features[0];
+      if (!top) return;
+      const props = (top.properties ?? {}) as Record<string, string | number | null>;
+
+      if (top.layer.id === "stays-circle" && top.geometry.type === "Point") {
+        showPopup(
+          top.geometry.coordinates as [number, number],
+          `Stay-Point (${String(props.trip_id ?? "")})`,
+          [
+            `Dwell: ${String(props.duration_secs ?? 0)}s | Points: ${String(props.point_count ?? 0)}`,
+            `H3: ${String(props.cell_id ?? "")}`,
+          ],
+          "text-amber-300",
+        );
+      } else if (top.layer.id === "corridors-line") {
+        const speedPart =
+          props.mean_speed_kmh !== null && props.mean_speed_kmh !== undefined
+            ? ` | Avg ${Number(props.mean_speed_kmh).toFixed(1)} km/h`
+            : "";
+        showPopup(
+          ev.lngLat,
+          "OD Corridor Flow",
+          [
+            `${String(props.from_cell ?? "").slice(-6)} -> ${String(props.to_cell ?? "").slice(-6)}`,
+            `${String(props.traversals ?? 0)} traversals | ${String(props.unique_trips ?? 0)} trips${speedPart}`,
+          ],
+          "text-cyan-300",
+        );
+      } else if (top.layer.id === "hotspots-fill") {
+        showPopup(
+          ev.lngLat,
+          `H3 Hotspot ${String(props.cell_id ?? "").slice(-7)}`,
+          [
+            `Density Score: ${Number(props.density_score ?? 0).toFixed(1)}`,
+            `${String(props.trip_count ?? 0)} trips | ${String(props.point_count ?? 0)} pts | ${String(props.stay_count ?? 0)} stays`,
+          ],
+          "text-violet-300",
+        );
+      }
+    };
+
+    const handleMouseMove = (ev: maplibregl.MapMouseEvent) => {
+      if (drawModeRef.current !== "idle") {
+        map.getCanvas().style.cursor = "crosshair";
+        return;
+      }
+      const presentLayers = STUDIO_INTERACTIVE_LAYERS.filter((id) => Boolean(map.getLayer(id)));
+      if (presentLayers.length === 0) return;
+      const hits = map.queryRenderedFeatures(ev.point, { layers: presentLayers });
+      map.getCanvas().style.cursor = hits.length > 0 ? "pointer" : "";
+    };
+
+    map.on("click", handleMapClick);
+    map.on("mousemove", handleMouseMove);
     return () => {
-      map.remove();
-      mapRef.current = null;
-      setMapReady(false);
+      map.off("click", handleMapClick);
+      map.off("mousemove", handleMouseMove);
+    };
+  }, [mapRef, styleRevision]);
+
+  // Dispose active studio popup only on unmount
+  useEffect(() => {
+    return () => {
+      activePopupRef.current?.remove();
+      activePopupRef.current = null;
     };
   }, []);
 
-  // Update map cursor for draw mode
+  // Update cursor immediately when toggling draw mode
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     map.getCanvas().style.cursor = drawMode === "idle" ? "" : "crosshair";
-  }, [drawMode]);
+  }, [drawMode, mapRef]);
 
-  // Sync analysis GeoJSON sources + fit bounds
+  // Sync GeoJSON sources whenever data or style changes
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || styleRevision === 0) return;
 
     (map.getSource("hotspots") as maplibregl.GeoJSONSource | undefined)?.setData(
       buildHotspotsGeoJson(report),
@@ -503,80 +487,53 @@ export default function MapLibreViewport({
     (map.getSource("stays") as maplibregl.GeoJSONSource | undefined)?.setData(
       buildStaysGeoJson(report),
     );
-
-    const layerExists = Boolean(map.getLayer("carto-dark-layer"));
-    const wasHidden =
-      layerExists && map.getLayoutProperty("carto-dark-layer", "visibility") === "none";
-
-    // When entering private offline mode, hide CARTO immediately before moving the camera.
-    if (basemapMode === "offline" && layerExists) {
-      map.setLayoutProperty("carto-dark-layer", "visibility", "none");
-    }
-
-    if (report) {
-      const { min_lon, min_lat, max_lon, max_lat } = report.bounds;
-      if (
-        Number.isFinite(min_lon) &&
-        Number.isFinite(min_lat) &&
-        Number.isFinite(max_lon) &&
-        Number.isFinite(max_lat)
-      ) {
-        const lonPad = max_lon - min_lon < 1e-5 ? 0.004 : 0;
-        const latPad = max_lat - min_lat < 1e-5 ? 0.004 : 0;
-        // When transitioning from private offline canvas back to CARTO tiles, jump synchronously
-        // to the public sample bounds BEFORE showing CARTO so no tiles are requested for the private viewport.
-        map.fitBounds(
-          [
-            [Math.max(-180, min_lon - lonPad), Math.max(-85, min_lat - latPad)],
-            [Math.min(180, max_lon + lonPad), Math.min(85, max_lat + latPad)],
-          ],
-          { padding: 52, duration: wasHidden && basemapMode === "carto" ? 0 : 550, maxZoom: 15 },
-        );
-      }
-    }
-
-    if (basemapMode === "carto" && layerExists) {
-      map.setLayoutProperty("carto-dark-layer", "visibility", "visible");
-    }
-  }, [report, closureImpact, basemapMode, mapReady]);
-
-  // Sync closure & detour sources
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !mapReady) return;
     (map.getSource("closure-zone") as maplibregl.GeoJSONSource | undefined)?.setData(
       buildClosureGeoJson(closureImpact),
     );
     (map.getSource("detours") as maplibregl.GeoJSONSource | undefined)?.setData(
       buildDetoursGeoJson(closureImpact),
     );
-  }, [closureImpact, mapReady]);
+  }, [report, closureImpact, mapRef, styleRevision]);
 
-  // Sync draft drawing overlay
+  // Smooth auto-fitBounds ONLY when loaded dataset bounds or dataset ownership change AND
+  // the target basemap style is active (prevents refitting on ordinary basemap switches while
+  // ensuring newly owned datasets with matching bounds still fit after an ownership camera snap).
+  useEffect(() => {
+    if (styleRevision === 0 || !isStyleSynced || !currentBoundsKey) return;
+    const fitToken = `${ownershipEpoch}:${currentBoundsKey}`;
+    if (lastFittedBoundsKeyRef.current === fitToken) return;
+    const isInitialFit = lastFittedBoundsKeyRef.current === "";
+    lastFittedBoundsKeyRef.current = fitToken;
+    fitData(isInitialFit ? 0 : 600);
+  }, [currentBoundsKey, fitData, isStyleSynced, ownershipEpoch, styleRevision]);
+
+  // Sync draft drawing vertices
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || styleRevision === 0) return;
     (map.getSource("draft-draw") as maplibregl.GeoJSONSource | undefined)?.setData(
       buildDraftGeoJson(draftPoints, drawMode),
     );
-  }, [draftPoints, drawMode, mapReady]);
+  }, [draftPoints, drawMode, mapRef, styleRevision]);
 
   // Sync layer visibility toggles
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || styleRevision === 0) return;
     const setVis = (id: string, visible: boolean) => {
       if (map.getLayer(id)) {
         map.setLayoutProperty(id, "visibility", visible ? "visible" : "none");
       }
     };
+    setVis("trips-casing", layers.trips);
     setVis("trips-line", layers.trips);
     setVis("hotspots-fill", layers.hotspots);
     setVis("hotspots-line", layers.hotspots);
+    setVis("corridors-casing", layers.corridors);
     setVis("corridors-line", layers.corridors);
     setVis("stays-circle", layers.stays);
     setVis("detours-line", layers.detours);
-  }, [layers, mapReady]);
+  }, [layers, mapRef, styleRevision]);
 
   const finishPolygon = () => {
     if (draftPoints.length >= 3) {
@@ -586,13 +543,51 @@ export default function MapLibreViewport({
     }
   };
 
+  if (webglUnavailable) {
+    return (
+      <MapWebGLFallback
+        title="WebGL Context Unavailable"
+        detail="Your browser disabled hardware/software WebGL acceleration, so MapLibre GL cannot render the interactive map canvas. All Rust WASM trajectory metrics, OD matrices, and CSV/GeoJSON exports remain fully available in the inspector panel."
+      />
+    );
+  }
+
+  const tone = resolved.definition.tone;
+  const palette = getOverlayPalette(basemapId);
+
   return (
-    <div className="relative w-full h-full min-h-[480px] rounded-2xl overflow-hidden border border-white/10 bg-[#0b0d14]">
-      <div ref={containerRef} className="w-full h-full min-h-[480px]" />
+    <div className="relative w-full h-[480px] lg:h-[520px] rounded-2xl overflow-hidden border border-white/10 bg-[#090c14]">
+      <div ref={containerRef} className="w-full h-full" />
+
+      {/* Top-Left: Basemap Switcher + Fallback/Loading Status */}
+      <div className="absolute top-3 left-3 z-10 flex flex-col items-start gap-2 pointer-events-none">
+        <div className="pointer-events-auto">
+          <BasemapSwitcher activeBasemap={basemapId} tone={tone} onSelect={onBasemapChange} />
+        </div>
+        <MapStatusPill
+          tone={tone}
+          basemapId={basemapId}
+          providerName={resolved.provider.name}
+          isFallback={resolved.isFallback}
+          isLoadingStyle={isLoadingStyle}
+        />
+      </div>
+
+      {/* Top-Right: Zoom / Fit-to-Data / Reset Controls */}
+      <div className="absolute top-3 right-3 z-10">
+        <MapCameraControls
+          tone={tone}
+          canFitData={Boolean(reportBounds)}
+          onZoomIn={zoomIn}
+          onZoomOut={zoomOut}
+          onFitData={() => fitData(500)}
+          onResetView={resetView}
+        />
+      </div>
 
       {/* Draw mode banner */}
       {drawMode !== "idle" && (
-        <div className="absolute top-4 left-4 right-4 z-10 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-black/85 backdrop-blur-md border border-orange-500/40 text-xs">
+        <div className="absolute top-16 left-3 right-14 z-20 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-black/88 backdrop-blur-md border border-orange-500/45 text-xs shadow-xl">
           <div className="text-orange-200 font-medium">
             {drawMode === "bbox"
               ? draftPoints.length === 0
@@ -625,36 +620,62 @@ export default function MapLibreViewport({
         </div>
       )}
 
-      {/* Map legend */}
-      <div className="absolute bottom-3 left-10 z-10 hidden sm:flex items-center gap-3 px-3 py-1.5 rounded-lg bg-black/75 backdrop-blur-md border border-white/10 text-[10px] font-mono text-slate-300">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-0.5 bg-indigo-400" />
-          Trips
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-sm bg-claude-accent/60 border border-violet-300/60" />
-          H3 Hotspots
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-0.5 bg-cyan-400" />
-          Corridors
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-2 h-2 rounded-full bg-amber-400" />
-          Stays
-        </span>
-        {closureImpact && (
-          <>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-red-500/50 border border-red-400" />
-              Closure
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-0.5 bg-emerald-400" />
-              Detours
-            </span>
-          </>
-        )}
+      {/* Bottom-Right: Adaptive Dark/Light Legend */}
+      <div className="absolute bottom-3 right-3 z-10 pointer-events-none">
+        <MapLegendShell tone={tone}>
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="w-3 h-0.5 rounded-full"
+              style={{ backgroundColor: palette.tripLineColor }}
+            />
+            Trips
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="w-2.5 h-2.5 rounded-sm border"
+              style={{
+                backgroundColor: `${palette.hotspotLineColor}44`,
+                borderColor: palette.hotspotLineColor,
+              }}
+            />
+            H3 Hex
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="w-3 h-0.5 rounded-full"
+              style={{ backgroundColor: palette.corridorLineColor }}
+            />
+            OD Arcs
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="w-2 h-2 rounded-full"
+              style={{ backgroundColor: palette.stayFillColor }}
+            />
+            Stays
+          </span>
+          {closureImpact && (
+            <>
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="w-2.5 h-2.5 rounded-sm border"
+                  style={{
+                    backgroundColor: `${palette.closureFillColor}55`,
+                    borderColor: palette.closureOutlineColor,
+                  }}
+                />
+                Closure
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="w-3 h-0.5 rounded-full"
+                  style={{ backgroundColor: palette.detourLineColor }}
+                />
+                Detours
+              </span>
+            </>
+          )}
+        </MapLegendShell>
       </div>
     </div>
   );
