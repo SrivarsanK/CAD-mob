@@ -48,36 +48,57 @@ export default function TransitPage() {
 
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef<number>(0);
+  const basemapUserChangeSeqRef = useRef<number>(0);
+  const preferredOnlineBasemapRef = useRef<BasemapId>(DEFAULT_BASEMAP_ID);
 
   const handleBasemapChange = useCallback((nextId: BasemapId) => {
+    basemapUserChangeSeqRef.current += 1;
     setBasemapId(nextId);
     if (nextId !== "offline") {
+      preferredOnlineBasemapRef.current = nextId;
       setPreferredOnlineBasemap(nextId);
     }
   }, []);
 
-  const startRequest = useCallback(async (query: string, nextBasemap?: BasemapId) => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const reqId = ++requestIdRef.current;
+  const startRequest = useCallback(
+    async (
+      query: string,
+      options?: {
+        nextBasemap?: BasemapId;
+        expectedBasemapSeq?: number;
+        forceBasemap?: boolean;
+      },
+    ) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const reqId = ++requestIdRef.current;
 
-    try {
-      const res = await fetch(`/api/transit?${query}`, { signal: controller.signal });
-      const json = (await res.json()) as TransitApiResponse;
-      if (reqId !== requestIdRef.current) return;
-      if (nextBasemap) setBasemapId(nextBasemap);
-      setResult(json);
-      setSelectedVehicleKey(null);
-      setLoading(false);
-    } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      if (reqId !== requestIdRef.current) return;
-      setResult({ status: "error", error: "Failed to contact /api/transit endpoint." });
-      setSelectedVehicleKey(null);
-      setLoading(false);
-    }
-  }, []);
+      try {
+        const res = await fetch(`/api/transit?${query}`, { signal: controller.signal });
+        const json = (await res.json()) as TransitApiResponse;
+        if (reqId !== requestIdRef.current) return;
+        if (
+          options?.nextBasemap &&
+          (options.forceBasemap ||
+            options.expectedBasemapSeq === undefined ||
+            basemapUserChangeSeqRef.current === options.expectedBasemapSeq)
+        ) {
+          setBasemapId(options.nextBasemap);
+        }
+        setResult(json);
+        setSelectedVehicleKey(null);
+        setLoading(false);
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (reqId !== requestIdRef.current) return;
+        setResult({ status: "error", error: "Failed to contact /api/transit endpoint." });
+        setSelectedVehicleKey(null);
+        setLoading(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -110,17 +131,39 @@ export default function TransitPage() {
     };
   }, []);
 
-  const triggerFeedLoad = (query: string, nextBasemap?: BasemapId) => {
+  const triggerFeedLoad = (
+    query: string,
+    options?: {
+      nextBasemap?: BasemapId;
+      expectedBasemapSeq?: number;
+      forceBasemap?: boolean;
+    },
+  ) => {
     setLoading(true);
-    void startRequest(query, nextBasemap);
+    void startRequest(query, options);
+  };
+
+  const resolveCustomFeedBasemapOptions = () => {
+    const basemapSeqAtStart = basemapUserChangeSeqRef.current;
+    if (!allowOnlineTilesForCustom) {
+      return { nextBasemap: "offline" as const, forceBasemap: true };
+    }
+    return {
+      nextBasemap: preferredOnlineBasemapRef.current,
+      expectedBasemapSeq: basemapSeqAtStart,
+    };
   };
 
   const handleSelectPreset = (presetId: string) => {
+    const basemapSeqAtStart = basemapUserChangeSeqRef.current;
     setCustomUrl("");
     setIsCustomFeedActive(false);
     setSelectedPreset(presetId);
     setSelectedVehicleKey(null);
-    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`, preferredOnlineBasemap);
+    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`, {
+      nextBasemap: preferredOnlineBasemapRef.current,
+      expectedBasemapSeq: basemapSeqAtStart,
+    });
   };
 
   const handleCustomSubmit = (e: React.FormEvent) => {
@@ -130,8 +173,10 @@ export default function TransitPage() {
     setSelectedVehicleKey(null);
     // Keep custom feed locations isolated on Offline Grid unless the user explicitly opted in
     // to driving external basemap tiles with the decoded coordinates.
-    const targetBasemap: BasemapId = allowOnlineTilesForCustom ? preferredOnlineBasemap : "offline";
-    triggerFeedLoad(`url=${encodeURIComponent(customUrl.trim())}`, targetBasemap);
+    triggerFeedLoad(
+      `url=${encodeURIComponent(customUrl.trim())}`,
+      resolveCustomFeedBasemapOptions(),
+    );
   };
 
   const indexedVehicles = useMemo(
@@ -163,13 +208,16 @@ export default function TransitPage() {
 
         <button
           type="button"
-          onClick={() =>
-            triggerFeedLoad(
-              isCustomFeedActive && customUrl.trim()
-                ? `url=${encodeURIComponent(customUrl.trim())}`
-                : `preset=${encodeURIComponent(selectedPreset)}`,
-            )
-          }
+          onClick={() => {
+            if (isCustomFeedActive && customUrl.trim()) {
+              triggerFeedLoad(
+                `url=${encodeURIComponent(customUrl.trim())}`,
+                resolveCustomFeedBasemapOptions(),
+              );
+            } else {
+              triggerFeedLoad(`preset=${encodeURIComponent(selectedPreset)}`);
+            }
+          }}
           disabled={loading}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white shrink-0"
         >

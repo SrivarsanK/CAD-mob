@@ -104,6 +104,8 @@ export default function MobilityStudio() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const requestGenRef = useRef<number>(0);
+  const basemapUserChangeSeqRef = useRef<number>(0);
+  const preferredOnlineBasemapRef = useRef<BasemapId>(DEFAULT_BASEMAP_ID);
 
   const cancelDraw = useCallback(() => {
     setDrawMode("idle");
@@ -116,8 +118,10 @@ export default function MobilityStudio() {
   };
 
   const handleBasemapChange = useCallback((nextId: BasemapId) => {
+    basemapUserChangeSeqRef.current += 1;
     setBasemapId(nextId);
     if (nextId !== "offline") {
+      preferredOnlineBasemapRef.current = nextId;
       setPreferredOnlineBasemap(nextId);
     }
   }, []);
@@ -138,8 +142,21 @@ export default function MobilityStudio() {
       cfg: AnalysisConfig;
       closureZone: ClosureZone | null;
       nextBasemap?: BasemapId;
+      expectedBasemapSeq?: number;
+      forceBasemap?: boolean;
     }) => {
-      const { gen, sampleId, label, payload, fmt, cfg, closureZone, nextBasemap } = params;
+      const {
+        gen,
+        sampleId,
+        label,
+        payload,
+        fmt,
+        cfg,
+        closureZone,
+        nextBasemap,
+        expectedBasemapSeq,
+        forceBasemap,
+      } = params;
       if (!payload.trim()) {
         if (gen !== requestGenRef.current) return;
         setReport(null);
@@ -174,7 +191,14 @@ export default function MobilityStudio() {
         setRawInput(payload);
         setInputFormat(fmt);
         setConfig(cfg);
-        if (nextBasemap) setBasemapId(nextBasemap);
+        if (
+          nextBasemap &&
+          (forceBasemap ||
+            expectedBasemapSeq === undefined ||
+            basemapUserChangeSeqRef.current === expectedBasemapSeq)
+        ) {
+          setBasemapId(nextBasemap);
+        }
         setReport(res.data);
         setComputeMs(res.elapsedMs);
         setActiveClosureZone(closureZone);
@@ -202,6 +226,7 @@ export default function MobilityStudio() {
   const loadBundledSample = useCallback(
     async (sample: BundledSample) => {
       const gen = ++requestGenRef.current;
+      const basemapSeqAtStart = basemapUserChangeSeqRef.current;
       setBusy(true);
       setError(null);
       setReport(null);
@@ -232,7 +257,8 @@ export default function MobilityStudio() {
           fmt: sample.format,
           cfg: nextConfig,
           closureZone: null,
-          nextBasemap: preferredOnlineBasemap,
+          nextBasemap: preferredOnlineBasemapRef.current,
+          expectedBasemapSeq: basemapSeqAtStart,
         });
       } catch (err) {
         if (gen !== requestGenRef.current) return;
@@ -240,7 +266,7 @@ export default function MobilityStudio() {
         setBusy(false);
       }
     },
-    [cancelDraw, config, executeAnalysisRun, preferredOnlineBasemap],
+    [cancelDraw, config, executeAnalysisRun],
   );
 
   // Initial engine metadata + default Porto sample load (shares requestGenRef to prevent race overwrite)
@@ -324,6 +350,7 @@ export default function MobilityStudio() {
         cfg: config,
         closureZone: null,
         nextBasemap: "offline",
+        forceBasemap: true,
       });
     } catch (err) {
       if (gen !== requestGenRef.current) return;

@@ -90,6 +90,11 @@ export function useResilientMap({
   }, [basemapId, resolved.provider.id, activeFallbackIndex, resolved.canFallbackFurther]);
 
   useEffect(() => {
+    initialCenterRef.current = initialCenter;
+    initialZoomRef.current = initialZoom;
+  }, [initialCenter, initialZoom]);
+
+  useEffect(() => {
     dataBoundsRef.current = dataBounds;
   }, [dataBounds]);
 
@@ -261,15 +266,24 @@ export function useResilientMap({
     const wasOffline = activeAppliedBasemapRef.current === "offline";
     const leavingOfflineToOnline = wasOffline && resolved.provider.id !== "offline-grid";
 
-    // When moving from private Offline Grid back to an online basemap for a public dataset,
-    // jump synchronously to the public bounds BEFORE requesting online tiles so private bounds
-    // never leak to external tile servers.
-    if (leavingOfflineToOnline && dataBoundsRef.current) {
-      map.fitBounds(dataBoundsRef.current, {
-        padding: { top: 68, right: 56, bottom: 56, left: 56 },
-        duration: 0,
-        maxZoom: 15,
-      });
+    // When moving from private Offline Grid back to an online basemap, synchronously move the
+    // camera to the public target BEFORE requesting online tiles so prior private bounds never
+    // reach external tile servers (even when the new public feed has null/empty bounds).
+    if (leavingOfflineToOnline) {
+      if (dataBoundsRef.current) {
+        map.fitBounds(dataBoundsRef.current, {
+          padding: { top: 68, right: 56, bottom: 56, left: 56 },
+          duration: 0,
+          maxZoom: 15,
+        });
+      } else {
+        map.jumpTo({
+          center: initialCenterRef.current,
+          zoom: initialZoomRef.current,
+          bearing: 0,
+          pitch: 0,
+        });
+      }
     }
 
     appliedProviderKeyRef.current = nextKey;
