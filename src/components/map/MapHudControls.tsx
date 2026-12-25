@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { type KeyboardEvent, type ReactNode, useRef } from "react";
 import {
   AlertTriangle,
   Crosshair,
@@ -42,10 +42,32 @@ export function BasemapSwitcher({
   onSelect,
   className = "",
 }: BasemapSwitcherProps) {
+  const buttonRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
   const shellClass =
     tone === "light"
       ? "bg-white/92 border-slate-900/15 shadow-lg shadow-slate-900/15"
       : "bg-[#0d1018]/88 border-white/15 shadow-lg shadow-black/50";
+
+  const handleKeyDown = (ev: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const count = BASEMAP_DEFINITIONS.length;
+    let nextIndex: number | null = null;
+    if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+      nextIndex = (index + 1) % count;
+    } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+      nextIndex = (index - 1 + count) % count;
+    } else if (ev.key === "Home") {
+      nextIndex = 0;
+    } else if (ev.key === "End") {
+      nextIndex = count - 1;
+    }
+
+    if (nextIndex !== null) {
+      ev.preventDefault();
+      onSelect(BASEMAP_DEFINITIONS[nextIndex].id);
+      buttonRefs.current[nextIndex]?.focus();
+    }
+  };
 
   return (
     <div
@@ -53,7 +75,7 @@ export function BasemapSwitcher({
       aria-label="Basemap style"
       className={`inline-flex items-center gap-0.5 p-1 rounded-xl backdrop-blur-md border ${shellClass} ${className}`}
     >
-      {BASEMAP_DEFINITIONS.map((basemap) => {
+      {BASEMAP_DEFINITIONS.map((basemap, idx) => {
         const Icon = BASEMAP_ICONS[basemap.id];
         const active = basemap.id === activeBasemap;
         const inactiveClass =
@@ -64,15 +86,20 @@ export function BasemapSwitcher({
         return (
           <button
             key={basemap.id}
+            ref={(el) => {
+              buttonRefs.current[idx] = el;
+            }}
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={active ? 0 : -1}
             title={
               basemap.privacyLocalOnly
                 ? "Offline Coordinate Grid: zero external tile calls for strict location privacy"
                 : `${basemap.label} basemap`
             }
             onClick={() => onSelect(basemap.id)}
+            onKeyDown={(ev) => handleKeyDown(ev, idx)}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claude-accent ${
               active
                 ? "bg-claude-accent text-white shadow-sm"

@@ -48,20 +48,28 @@ export interface OverlayPalette {
   vehicleLabelHalo: string;
 }
 
-export const MAPLIBRE_WORKER_URL = "/maplibre/maplibre-gl-worker.mjs";
+export const MAPLIBRE_WORKER_PATH = "/maplibre/maplibre-gl-worker.mjs";
 export const DEFAULT_BASEMAP_ID: BasemapId = "dark";
 export const OFFLINE_GRATICULE_SOURCE_ID = "cad-mob-offline-graticule";
 
 let workerConfigured = false;
 
+export function getMapLibreWorkerUrl(): string {
+  const version = typeof maplibregl.getVersion === "function" ? maplibregl.getVersion() : "";
+  return version
+    ? `${MAPLIBRE_WORKER_PATH}?v=${encodeURIComponent(version)}`
+    : MAPLIBRE_WORKER_PATH;
+}
+
 /**
  * MapLibre GL v6 derives its ESM worker path from `import.meta.url`, which breaks
- * inside Next.js hashed chunk directories. Pointing it at the static worker copied
- * to `/maplibre/maplibre-gl-worker.mjs` guarantees GeoJSON and vector tile decoding.
+ * inside Next.js hashed chunk directories. Pointing it at the versioned static worker
+ * copied to `/maplibre/maplibre-gl-worker.mjs` guarantees GeoJSON and vector tile decoding
+ * and prevents stale worker/renderer mismatches across upgrades.
  */
 export function ensureMapLibreWorker(): void {
   if (workerConfigured || typeof window === "undefined") return;
-  maplibregl.setWorkerUrl(MAPLIBRE_WORKER_URL);
+  maplibregl.setWorkerUrl(getMapLibreWorkerUrl());
   workerConfigured = true;
 }
 

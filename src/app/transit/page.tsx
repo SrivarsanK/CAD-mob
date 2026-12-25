@@ -1,10 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Cpu, MapPin, Radio, RefreshCw, ShieldCheck, Train } from "lucide-react";
 import TransitMapViewport from "@/components/transit/TransitMapViewport";
 import { type BasemapId, DEFAULT_BASEMAP_ID } from "@/lib/map/basemaps";
-import { routeAccentColor } from "@/lib/map/geometry";
+import { normalizeTransitVehicles, routeAccentColor } from "@/lib/map/geometry";
 import { PUBLIC_GTFS_RT_PRESETS } from "@/lib/transit/feeds";
 import type { GtfsRtTripUpdate, GtfsRtVehicle } from "@/lib/wasm/types";
 
@@ -38,15 +38,25 @@ const PRESET_CENTERS: Record<string, [number, number]> = {
 export default function TransitPage() {
   const [selectedPreset, setSelectedPreset] = useState<string>(PUBLIC_GTFS_RT_PRESETS[0].id);
   const [customUrl, setCustomUrl] = useState<string>("");
+  const [isCustomFeedActive, setIsCustomFeedActive] = useState<boolean>(false);
+  const [allowOnlineTilesForCustom, setAllowOnlineTilesForCustom] = useState<boolean>(false);
   const [result, setResult] = useState<TransitApiResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [basemapId, setBasemapId] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
-  const [selectedVehicleId, setSelectedVehicleId] = useState<string | null>(null);
+  const [preferredOnlineBasemap, setPreferredOnlineBasemap] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
+  const [selectedVehicleKey, setSelectedVehicleKey] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef<number>(0);
 
-  const startRequest = useCallback(async (query: string) => {
+  const handleBasemapChange = useCallback((nextId: BasemapId) => {
+    setBasemapId(nextId);
+    if (nextId !== "offline") {
+      setPreferredOnlineBasemap(nextId);
+    }
+  }, []);
+
+  const startRequest = useCallback(async (query: string, nextBasemap?: BasemapId) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -56,13 +66,15 @@ export default function TransitPage() {
       const res = await fetch(`/api/transit?${query}`, { signal: controller.signal });
       const json = (await res.json()) as TransitApiResponse;
       if (reqId !== requestIdRef.current) return;
+      if (nextBasemap) setBasemapId(nextBasemap);
       setResult(json);
-      setSelectedVehicleId(null);
+      setSelectedVehicleKey(null);
       setLoading(false);
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (reqId !== requestIdRef.current) return;
       setResult({ status: "error", error: "Failed to contact /api/transit endpoint." });
+      setSelectedVehicleKey(null);
       setLoading(false);
     }
   }, []);
@@ -79,12 +91,14 @@ export default function TransitPage() {
       .then((json) => {
         if (reqId !== requestIdRef.current) return;
         setResult(json);
+        setSelectedVehicleKey(null);
         setLoading(false);
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
         if (reqId !== requestIdRef.current) return;
         setResult({ status: "error", error: "Failed to contact /api/transit endpoint." });
+        setSelectedVehicleKey(null);
         setLoading(false);
       });
 
@@ -96,27 +110,35 @@ export default function TransitPage() {
     };
   }, []);
 
-  const triggerFeedLoad = (query: string) => {
+  const triggerFeedLoad = (query: string, nextBasemap?: BasemapId) => {
     setLoading(true);
-    void startRequest(query);
+    void startRequest(query, nextBasemap);
   };
 
   const handleSelectPreset = (presetId: string) => {
     setCustomUrl("");
+    setIsCustomFeedActive(false);
     setSelectedPreset(presetId);
-    setSelectedVehicleId(null);
-    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`);
+    setSelectedVehicleKey(null);
+    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`, preferredOnlineBasemap);
   };
 
   const handleCustomSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!customUrl.trim()) return;
-    setSelectedVehicleId(null);
-    triggerFeedLoad(`url=${encodeURIComponent(customUrl.trim())}`);
+    setIsCustomFeedActive(true);
+    setSelectedVehicleKey(null);
+    // Keep custom feed locations isolated on Offline Grid unless the user explicitly opted in
+    // to driving external basemap tiles with the decoded coordinates.
+    const targetBasemap: BasemapId = allowOnlineTilesForCustom ? preferredOnlineBasemap : "offline";
+    triggerFeedLoad(`url=${encodeURIComponent(customUrl.trim())}`, targetBasemap);
   };
 
-  const allVehicles = result?.data?.vehicles ?? [];
-  const displayedVehicles = allVehicles.slice(0, MAX_DISPLAYED_ROWS);
+  const indexedVehicles = useMemo(
+    () => normalizeTransitVehicles(result?.data?.vehicles ?? []),
+    [result?.data?.vehicles],
+  );
+  const displayedVehicles = indexedVehicles.slice(0, MAX_DISPLAYED_ROWS);
   const displayedUpdates = result?.data?.tripUpdates.slice(0, MAX_DISPLAYED_ROWS) ?? [];
   const defaultCenter = PRESET_CENTERS[selectedPreset] ?? [-71.062, 42.356];
   const feedKey = `${result?.feedUrl ?? selectedPreset}:${result?.fetchedAt ?? ""}`;
@@ -143,7 +165,7 @@ export default function TransitPage() {
           type="button"
           onClick={() =>
             triggerFeedLoad(
-              customUrl.trim()
+              isCustomFeedActive && customUrl.trim()
                 ? `url=${encodeURIComponent(customUrl.trim())}`
                 : `preset=${encodeURIComponent(selectedPreset)}`,
             )
@@ -165,7 +187,7 @@ export default function TransitPage() {
               type="button"
               onClick={() => handleSelectPreset(preset.id)}
               className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
-                !customUrl && selectedPreset === preset.id
+                !isCustomFeedActive && selectedPreset === preset.id
                   ? "bg-claude-accent text-white border-claude-accent"
                   : "bg-white/[0.04] text-claude-text-secondary border-white/10 hover:text-white"
               }`}
@@ -175,25 +197,38 @@ export default function TransitPage() {
           ))}
         </div>
 
-        <form onSubmit={handleCustomSubmit} className="flex flex-col sm:flex-row gap-2">
-          <label htmlFor="custom-gtfs-rt-url" className="sr-only">
-            Custom public HTTPS GTFS-RT protobuf URL
+        <form onSubmit={handleCustomSubmit} className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row gap-2">
+            <label htmlFor="custom-gtfs-rt-url" className="sr-only">
+              Custom public HTTPS GTFS-RT protobuf URL
+            </label>
+            <input
+              id="custom-gtfs-rt-url"
+              type="url"
+              value={customUrl}
+              onChange={(e) => setCustomUrl(e.target.value)}
+              placeholder="Custom public HTTPS GTFS-RT .pb URL (private/loopback/metadata IPs blocked)"
+              className="flex-1 rounded-xl bg-black/40 border border-white/15 px-3.5 py-2 text-base sm:text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-claude-accent"
+            />
+            <button
+              type="submit"
+              disabled={loading || !customUrl.trim()}
+              className="px-4 py-2 rounded-xl bg-claude-accent hover:bg-claude-accent/90 text-xs font-semibold text-white disabled:opacity-40"
+            >
+              Decode Feed
+            </button>
+          </div>
+          <label className="inline-flex items-center gap-2 text-[11px] text-claude-text-secondary cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={allowOnlineTilesForCustom}
+              onChange={(e) => setAllowOnlineTilesForCustom(e.target.checked)}
+              className="rounded border-white/25 bg-black/40 text-claude-accent focus:ring-claude-accent"
+            />
+            <span>
+              Allow custom feed bounds to load online street tiles (unchecked uses Offline Grid for zero third-party tile calls)
+            </span>
           </label>
-          <input
-            id="custom-gtfs-rt-url"
-            type="url"
-            value={customUrl}
-            onChange={(e) => setCustomUrl(e.target.value)}
-            placeholder="Custom public HTTPS GTFS-RT .pb URL (private/loopback/metadata IPs blocked)"
-            className="flex-1 rounded-xl bg-black/40 border border-white/15 px-3.5 py-2 text-base sm:text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-claude-accent"
-          />
-          <button
-            type="submit"
-            disabled={loading || !customUrl.trim()}
-            className="px-4 py-2 rounded-xl bg-claude-accent hover:bg-claude-accent/90 text-xs font-semibold text-white disabled:opacity-40"
-          >
-            Decode Feed
-          </button>
         </form>
       </section>
 
@@ -225,8 +260,8 @@ export default function TransitPage() {
             <MapPin size={14} className="text-claude-accent" />
             <span>
               Live Fleet Map
-              {allVehicles.length > 0
-                ? ` (${allVehicles.length.toLocaleString()} plotted)`
+              {indexedVehicles.length > 0
+                ? ` (${indexedVehicles.length.toLocaleString()} plotted)`
                 : loading
                   ? " (Decoding protobuf...)"
                   : ""}
@@ -237,14 +272,32 @@ export default function TransitPage() {
           </span>
         </div>
 
+        {isCustomFeedActive && basemapId === "offline" && indexedVehicles.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-100">
+            <div className="inline-flex items-center gap-2">
+              <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
+              <span>
+                Custom feed plotted on Offline Grid (0 third-party tile requests). Ready to view on real streets?
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleBasemapChange(preferredOnlineBasemap)}
+              className="px-3 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-100 font-semibold transition-colors"
+            >
+              Enable Street Basemap
+            </button>
+          </div>
+        )}
+
         <TransitMapViewport
-          vehicles={allVehicles}
+          vehicles={indexedVehicles}
           feedKey={feedKey}
           defaultCenter={defaultCenter}
           basemapId={basemapId}
-          onBasemapChange={setBasemapId}
-          selectedVehicleId={selectedVehicleId}
-          onSelectVehicle={setSelectedVehicleId}
+          onBasemapChange={handleBasemapChange}
+          selectedVehicleKey={selectedVehicleKey}
+          onSelectVehicle={setSelectedVehicleKey}
           emptyNotice={
             loading
               ? "Decoding GTFS-Realtime protobuf stream in Rust WASM..."
@@ -297,12 +350,12 @@ export default function TransitPage() {
               ) : (
                 <div className="max-h-96 overflow-y-auto custom-scrollbar divide-y divide-white/5 text-xs font-mono">
                   {displayedVehicles.map((v) => {
-                    const isSelected = selectedVehicleId === v.entity_id;
+                    const isSelected = selectedVehicleKey === v.selectionKey;
                     return (
                       <button
-                        key={v.entity_id}
+                        key={v.selectionKey}
                         type="button"
-                        onClick={() => setSelectedVehicleId(v.entity_id)}
+                        onClick={() => setSelectedVehicleKey(v.selectionKey)}
                         className={`w-full text-left py-2 px-2 rounded-lg flex items-center justify-between gap-3 transition-colors ${
                           isSelected ? "bg-claude-accent/20" : "hover:bg-white/[0.04]"
                         }`}
@@ -315,7 +368,7 @@ export default function TransitPage() {
                           <div className="min-w-0">
                             <div className="text-white font-semibold truncate">
                               Route {v.route_id ?? "N/A"} &middot;{" "}
-                              {v.label ?? v.vehicle_id ?? v.entity_id}
+                              {v.label ?? v.vehicle_id ?? (v.entity_id || v.selectionKey)}
                             </div>
                             <div className="text-[11px] text-claude-text-muted">
                               {v.latitude.toFixed(4)}, {v.longitude.toFixed(4)}
@@ -351,11 +404,11 @@ export default function TransitPage() {
                 </p>
               ) : (
                 <div className="max-h-96 overflow-y-auto custom-scrollbar divide-y divide-white/5 text-xs font-mono">
-                  {displayedUpdates.map((tu) => {
+                  {displayedUpdates.map((tu, idx) => {
                     const delay = tu.arrival_delay_secs;
                     return (
                       <div
-                        key={tu.entity_id}
+                        key={`${tu.entity_id || "tu"}-${idx}`}
                         className="py-2 flex items-center justify-between gap-3"
                       >
                         <div className="min-w-0">

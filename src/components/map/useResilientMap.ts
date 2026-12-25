@@ -12,8 +12,24 @@ import {
 } from "@/lib/map/basemaps";
 import type { BoundsTuple } from "@/lib/map/geometry";
 
-const STYLE_LOAD_TIMEOUT_MS = 7500;
+const BASEMAP_LOAD_TIMEOUT_MS = 8500;
 const TILE_ERROR_FALLBACK_THRESHOLD = 4;
+
+const OVERLAY_SOURCE_IDS = new Set([
+  "hotspots",
+  "corridors",
+  "trips",
+  "stays",
+  "closure-zone",
+  "detours",
+  "draft-draw",
+  "transit-vehicles",
+  OFFLINE_GRATICULE_SOURCE_ID,
+]);
+
+function isOverlaySource(sourceId: string | undefined): boolean {
+  return sourceId !== undefined && OVERLAY_SOURCE_IDS.has(sourceId);
+}
 
 interface UseResilientMapOptions {
   basemapId: BasemapId;
@@ -39,6 +55,7 @@ export function useResilientMap({
     index: number;
   }>({ basemapId, index: 0 });
   const [styleRevision, setStyleRevision] = useState<number>(0);
+  const [appliedBasemapId, setAppliedBasemapId] = useState<BasemapId | null>(null);
   const [isLoadingStyle, setIsLoadingStyle] = useState<boolean>(true);
 
   const activeFallbackIndex =
@@ -48,10 +65,13 @@ export function useResilientMap({
 
   const onStyleReadyRef = useRef(onStyleReady);
   const basemapIdRef = useRef(basemapId);
+  const providerIdRef = useRef(resolved.provider.id);
   const fallbackIndexRef = useRef(activeFallbackIndex);
   const canFallbackRef = useRef(resolved.canFallbackFurther);
   const appliedProviderKeyRef = useRef<string>("");
-  const styleLoadedForCurrentRef = useRef<boolean>(false);
+  const activeAppliedBasemapRef = useRef<BasemapId | null>(null);
+  const basemapLoadedForCurrentRef = useRef<boolean>(false);
+  const pendingFallbackRef = useRef<boolean>(false);
   const tileErrorsRef = useRef<number>(0);
   const timeoutRef = useRef<number | null>(null);
   const initialCenterRef = useRef(initialCenter);
@@ -64,9 +84,10 @@ export function useResilientMap({
 
   useEffect(() => {
     basemapIdRef.current = basemapId;
+    providerIdRef.current = resolved.provider.id;
     fallbackIndexRef.current = activeFallbackIndex;
     canFallbackRef.current = resolved.canFallbackFurther;
-  }, [basemapId, activeFallbackIndex, resolved.canFallbackFurther]);
+  }, [basemapId, resolved.provider.id, activeFallbackIndex, resolved.canFallbackFurther]);
 
   useEffect(() => {
     dataBoundsRef.current = dataBounds;
@@ -80,7 +101,8 @@ export function useResilientMap({
   }, []);
 
   const triggerFallback = useCallback(() => {
-    if (!canFallbackRef.current) return;
+    if (!canFallbackRef.current || pendingFallbackRef.current) return;
+    pendingFallbackRef.current = true;
     clearWatchdog();
     const targetBasemap = basemapIdRef.current;
     const nextIdx = fallbackIndexRef.current + 1;
@@ -89,15 +111,21 @@ export function useResilientMap({
     setFallbackState({ basemapId: targetBasemap, index: nextIdx });
   }, [clearWatchdog]);
 
-  const startWatchdog = useCallback(() => {
-    clearWatchdog();
-    if (!canFallbackRef.current) return;
-    timeoutRef.current = window.setTimeout(() => {
-      if (!styleLoadedForCurrentRef.current) {
-        triggerFallback();
-      }
-    }, STYLE_LOAD_TIMEOUT_MS);
-  }, [clearWatchdog, triggerFallback]);
+  const startWatchdog = useCallback(
+    (providerKey: string) => {
+      clearWatchdog();
+      if (!canFallbackRef.current) return;
+      timeoutRef.current = window.setTimeout(() => {
+        if (
+          appliedProviderKeyRef.current === providerKey &&
+          !basemapLoadedForCurrentRef.current
+        ) {
+          triggerFallback();
+        }
+      }, BASEMAP_LOAD_TIMEOUT_MS);
+    },
+    [clearWatchdog, triggerFallback],
+  );
 
   // Initialize MapLibre GL map once
   useEffect(() => {
@@ -119,8 +147,11 @@ export function useResilientMap({
       fallbackIndexRef.current,
       dataBoundsRef.current,
     );
-    appliedProviderKeyRef.current = `${initialResolved.definition.id}:${initialResolved.resolvedIndex}`;
-    styleLoadedForCurrentRef.current = false;
+    const initialKey = `${initialResolved.definition.id}:${initialResolved.resolvedIndex}`;
+    appliedProviderKeyRef.current = initialKey;
+    providerIdRef.current = initialResolved.provider.id;
+    basemapLoadedForCurrentRef.current = false;
+    pendingFallbackRef.current = false;
     tileErrorsRef.current = 0;
 
     let map: maplibregl.Map;
@@ -142,12 +173,33 @@ export function useResilientMap({
 
     map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-left");
 
-    const handleStyleLoad = () => {
-      styleLoadedForCurrentRef.current = true;
+    const markBasemapReady = () => {
+      if (basemapLoadedForCurrentRef.current) return;
+      basemapLoadedForCurrentRef.current = true;
       clearWatchdog();
-      onStyleReadyRef.current(map, basemapIdRef.current);
       setIsLoadingStyle(false);
+    };
+
+    const handleStyleLoad = () => {
+      const activeId = basemapIdRef.current;
+      activeAppliedBasemapRef.current = activeId;
+      onStyleReadyRef.current(map, activeId);
+      setAppliedBasemapId(activeId);
       setStyleRevision((rev) => rev + 1);
+
+      // Pure local Offline Grid has no remote basemap tile sources, so it is ready immediately.
+      // Online vector/raster providers keep the provider watchdog armed until actual basemap
+      // source data loads (catching stalled raster tile servers like Satellite/OSM).
+      if (providerIdRef.current === "offline-grid") {
+        markBasemapReady();
+      }
+    };
+
+    const handleSourceData = (ev: maplibregl.MapSourceDataEvent) => {
+      if (basemapLoadedForCurrentRef.current) return;
+      if (!ev.isSourceLoaded) return;
+      if (isOverlaySource(ev.sourceId)) return;
+      markBasemapReady();
     };
 
     const handleError = (ev: maplibregl.ErrorEvent) => {
@@ -155,37 +207,29 @@ export function useResilientMap({
       // Ignore abort errors triggered during fast pans or style switches.
       if (/abort/i.test(errMsg)) return;
 
-      if (!styleLoadedForCurrentRef.current) {
+      const sourceId =
+        "sourceId" in ev && typeof ev.sourceId === "string" ? ev.sourceId : undefined;
+      if (isOverlaySource(sourceId)) return;
+
+      // Style-level failure before any basemap source loaded triggers immediate fallback.
+      if (!sourceId && !basemapLoadedForCurrentRef.current) {
         triggerFallback();
         return;
       }
 
-      const sourceId =
-        "sourceId" in ev && typeof ev.sourceId === "string" ? ev.sourceId : undefined;
-      // Only count failures from basemap tile sources, not user GeoJSON overlays.
-      const isOverlaySource =
-        sourceId === "hotspots" ||
-        sourceId === "corridors" ||
-        sourceId === "trips" ||
-        sourceId === "stays" ||
-        sourceId === "closure-zone" ||
-        sourceId === "detours" ||
-        sourceId === "draft-draw" ||
-        sourceId === "transit-vehicles" ||
-        sourceId === OFFLINE_GRATICULE_SOURCE_ID;
-
-      if (!isOverlaySource) {
-        tileErrorsRef.current += 1;
-        if (tileErrorsRef.current >= TILE_ERROR_FALLBACK_THRESHOLD) {
-          triggerFallback();
-        }
+      tileErrorsRef.current += 1;
+      if (tileErrorsRef.current >= TILE_ERROR_FALLBACK_THRESHOLD) {
+        triggerFallback();
       }
     };
 
     map.on("style.load", handleStyleLoad);
+    map.on("sourcedata", handleSourceData);
     map.on("error", handleError);
 
-    startWatchdog();
+    if (initialResolved.provider.id !== "offline-grid") {
+      startWatchdog(initialKey);
+    }
     mapRef.current = map;
 
     const resizeObserver = new ResizeObserver(() => {
@@ -197,10 +241,12 @@ export function useResilientMap({
       clearWatchdog();
       resizeObserver.disconnect();
       map.off("style.load", handleStyleLoad);
+      map.off("sourcedata", handleSourceData);
       map.off("error", handleError);
       map.remove();
       mapRef.current = null;
       appliedProviderKeyRef.current = "";
+      activeAppliedBasemapRef.current = null;
     };
   }, [clearWatchdog, startWatchdog, triggerFallback]);
 
@@ -212,15 +258,43 @@ export function useResilientMap({
     const nextKey = `${resolved.definition.id}:${resolved.resolvedIndex}`;
     if (appliedProviderKeyRef.current === nextKey) return;
 
+    const wasOffline = activeAppliedBasemapRef.current === "offline";
+    const leavingOfflineToOnline = wasOffline && resolved.provider.id !== "offline-grid";
+
+    // When moving from private Offline Grid back to an online basemap for a public dataset,
+    // jump synchronously to the public bounds BEFORE requesting online tiles so private bounds
+    // never leak to external tile servers.
+    if (leavingOfflineToOnline && dataBoundsRef.current) {
+      map.fitBounds(dataBoundsRef.current, {
+        padding: { top: 68, right: 56, bottom: 56, left: 56 },
+        duration: 0,
+        maxZoom: 15,
+      });
+    }
+
     appliedProviderKeyRef.current = nextKey;
-    styleLoadedForCurrentRef.current = false;
+    providerIdRef.current = resolved.provider.id;
+    basemapLoadedForCurrentRef.current = false;
+    pendingFallbackRef.current = false;
     tileErrorsRef.current = 0;
+
     const rafId = window.requestAnimationFrame(() => setIsLoadingStyle(true));
-    startWatchdog();
+    if (resolved.provider.id !== "offline-grid") {
+      startWatchdog(nextKey);
+    } else {
+      clearWatchdog();
+    }
     map.setStyle(resolved.provider.style, { diff: false });
 
     return () => window.cancelAnimationFrame(rafId);
-  }, [resolved.definition.id, resolved.resolvedIndex, resolved.provider.style, startWatchdog]);
+  }, [
+    clearWatchdog,
+    resolved.definition.id,
+    resolved.provider.id,
+    resolved.provider.style,
+    resolved.resolvedIndex,
+    startWatchdog,
+  ]);
 
   // Refresh offline coordinate grid when bounds change while offline grid is active
   useEffect(() => {
@@ -278,6 +352,7 @@ export function useResilientMap({
     containerRef,
     mapRef,
     styleRevision,
+    isStyleSynced: appliedBasemapId === basemapId,
     isLoadingStyle,
     webglUnavailable,
     resolved,

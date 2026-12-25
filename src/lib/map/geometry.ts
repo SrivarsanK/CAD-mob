@@ -7,19 +7,33 @@ import type {
 export type BoundsTuple = [[number, number], [number, number]];
 export type DrawMode = "idle" | "bbox" | "polygon";
 
+export interface IndexedTransitVehicle extends GtfsRtVehicle {
+  selectionKey: string;
+}
+
+const MERCATOR_MAX_LAT = 85;
+
 export function emptyFeatureCollection(): GeoJSON.FeatureCollection {
   return { type: "FeatureCollection", features: [] };
 }
 
+/**
+ * Validates geographic WGS84 coordinates (lon in [-180, 180], lat in [-90, 90]).
+ * Web Mercator projection clamping (+/-85 deg) is handled separately when fitting bounds.
+ */
 export function isValidLngLat(lon: number, lat: number): boolean {
   return (
     Number.isFinite(lon) &&
     Number.isFinite(lat) &&
     lon >= -180 &&
     lon <= 180 &&
-    lat >= -85 &&
-    lat <= 85
+    lat >= -90 &&
+    lat <= 90
   );
+}
+
+export function clampMercatorLat(lat: number): number {
+  return Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, lat));
 }
 
 export function normalizeBounds(
@@ -31,11 +45,22 @@ export function normalizeBounds(
   if (!isValidLngLat(minLon, minLat) || !isValidLngLat(maxLon, maxLat)) {
     return null;
   }
-  const lonPad = maxLon - minLon < 1e-4 ? 0.006 : 0;
-  const latPad = maxLat - minLat < 1e-4 ? 0.006 : 0;
+  const orderedMinLon = Math.min(minLon, maxLon);
+  const orderedMaxLon = Math.max(minLon, maxLon);
+  const clampedMinLat = clampMercatorLat(Math.min(minLat, maxLat));
+  const clampedMaxLat = clampMercatorLat(Math.max(minLat, maxLat));
+
+  const lonPad = orderedMaxLon - orderedMinLon < 1e-4 ? 0.006 : 0;
+  const latPad = clampedMaxLat - clampedMinLat < 1e-4 ? 0.006 : 0;
   return [
-    [Math.max(-180, minLon - lonPad), Math.max(-85, minLat - latPad)],
-    [Math.min(180, maxLon + lonPad), Math.min(85, maxLat + latPad)],
+    [
+      Math.max(-180, orderedMinLon - lonPad),
+      Math.max(-MERCATOR_MAX_LAT, clampedMinLat - latPad),
+    ],
+    [
+      Math.min(180, orderedMaxLon + lonPad),
+      Math.min(MERCATOR_MAX_LAT, clampedMaxLat + latPad),
+    ],
   ];
 }
 
@@ -109,9 +134,16 @@ export function boundsKey(bounds: BoundsTuple | null): string {
   return `${bounds[0][0].toFixed(5)},${bounds[0][1].toFixed(5)},${bounds[1][0].toFixed(5)},${bounds[1][1].toFixed(5)}`;
 }
 
+function wrapLon(lon: number): number {
+  let wrapped = ((((lon + 180) % 360) + 360) % 360) - 180;
+  if (wrapped === -180 && lon > 0) wrapped = 180;
+  return Number(wrapped.toFixed(6));
+}
+
 /**
- * Generates a smooth quadratic Bezier arc between two lon/lat centers so bidirectional
- * OD corridor flows stay visually distinct instead of collapsing into one straight segment.
+ * Generates a smooth quadratic Bezier arc between two lon/lat centers using the shortest
+ * wrapped longitude difference so bidirectional OD flows separate cleanly and antimeridian
+ * crossings never generate out-of-range latitudes.
  */
 export function buildCurvedArc(
   from: [number, number],
@@ -119,32 +151,85 @@ export function buildCurvedArc(
   segments = 18,
   curvature = 0.2,
 ): [number, number][] {
-  const [x1, y1] = from;
-  const [x2, y2] = to;
-  const dx = x2 - x1;
+  const [x1, rawY1] = from;
+  const [x2, rawY2] = to;
+  const y1 = clampMercatorLat(rawY1);
+  const y2 = clampMercatorLat(rawY2);
+
+  let dx = x2 - x1;
+  if (dx > 180) dx -= 360;
+  else if (dx < -180) dx += 360;
+
+  const unwrappedX2 = x1 + dx;
   const dy = y2 - y1;
   const dist = Math.hypot(dx, dy);
 
   if (dist < 1e-6 || segments < 2) {
-    return [from, to];
+    return [
+      [wrapLon(x1), y1],
+      [wrapLon(x2), y2],
+    ];
   }
 
   // Perpendicular control point shifted left of the directed vector so A->B and B->A separate naturally.
-  const midX = (x1 + x2) / 2;
+  const midX = (x1 + unwrappedX2) / 2;
   const midY = (y1 + y2) / 2;
   const offset = dist * curvature;
   const ctrlX = midX - (dy / dist) * offset;
-  const ctrlY = midY + (dx / dist) * offset;
+  const ctrlY = clampMercatorLat(midY + (dx / dist) * offset);
 
   const coords: [number, number][] = [];
   for (let i = 0; i <= segments; i += 1) {
     const t = i / segments;
     const inv = 1 - t;
-    const lng = inv * inv * x1 + 2 * inv * t * ctrlX + t * t * x2;
-    const lat = inv * inv * y1 + 2 * inv * t * ctrlY + t * t * y2;
+    const lng = inv * inv * x1 + 2 * inv * t * ctrlX + t * t * unwrappedX2;
+    const lat = clampMercatorLat(inv * inv * y1 + 2 * inv * t * ctrlY + t * t * y2);
     coords.push([Number(lng.toFixed(6)), Number(lat.toFixed(6))]);
   }
   return coords;
+}
+
+/**
+ * Splits an unwrapped polyline whenever it crosses +/-180 deg longitude so every emitted
+ * segment stays strictly within [-180, 180] without drawing a cross-map horizontal line.
+ */
+export function splitArcAtAntimeridian(
+  unwrappedCoords: readonly [number, number][],
+): [number, number][][] {
+  if (unwrappedCoords.length === 0) return [];
+  const parts: [number, number][][] = [];
+  let current: [number, number][] = [
+    [wrapLon(unwrappedCoords[0][0]), unwrappedCoords[0][1]],
+  ];
+
+  for (let i = 1; i < unwrappedCoords.length; i += 1) {
+    const [xA, yA] = unwrappedCoords[i - 1];
+    const [xB, yB] = unwrappedCoords[i];
+    const boundary =
+      (xA <= 180 && xB > 180) || (xA > 180 && xB <= 180)
+        ? 180
+        : (xA >= -180 && xB < -180) || (xA < -180 && xB >= -180)
+          ? -180
+          : null;
+
+    if (boundary !== null && Math.abs(xB - xA) > 1e-9) {
+      const t = (boundary - xA) / (xB - xA);
+      const crossLat = Number((yA + t * (yB - yA)).toFixed(6));
+      const exitLon = xA > boundary || (xA === boundary && xB < boundary) ? -180 : 180;
+      const enterLon = -exitLon;
+      current.push([exitLon, crossLat]);
+      parts.push(current);
+      current = [
+        [enterLon, crossLat],
+        [wrapLon(xB), yB],
+      ];
+    } else {
+      current.push([wrapLon(xB), yB]);
+    }
+  }
+
+  parts.push(current);
+  return parts;
 }
 
 export function buildHotspotsGeoJson(report: AnalysisReport | null): GeoJSON.FeatureCollection {
@@ -173,21 +258,26 @@ export function buildCorridorsGeoJson(report: AnalysisReport | null): GeoJSON.Fe
   const maxTrav = Math.max(...report.corridors.map((c) => c.traversals), 1);
   return {
     type: "FeatureCollection",
-    features: report.corridors.map((c) => ({
-      type: "Feature",
-      properties: {
-        from_cell: c.from_cell,
-        to_cell: c.to_cell,
-        traversals: c.traversals,
-        unique_trips: c.unique_trips,
-        mean_speed_kmh: c.mean_speed_kmh ?? null,
-        weight: Number(Math.max(1.8, (c.traversals / maxTrav) * 5.6).toFixed(2)),
-      },
-      geometry: {
-        type: "LineString",
-        coordinates: buildCurvedArc(c.from_center, c.to_center),
-      },
-    })),
+    features: report.corridors.map((c) => {
+      const parts = splitArcAtAntimeridian(buildCurvedArc(c.from_center, c.to_center));
+      const geometry: GeoJSON.LineString | GeoJSON.MultiLineString =
+        parts.length === 1
+          ? { type: "LineString", coordinates: parts[0] }
+          : { type: "MultiLineString", coordinates: parts };
+
+      return {
+        type: "Feature",
+        properties: {
+          from_cell: c.from_cell,
+          to_cell: c.to_cell,
+          traversals: c.traversals,
+          unique_trips: c.unique_trips,
+          mean_speed_kmh: c.mean_speed_kmh ?? null,
+          weight: Number(Math.max(1.8, (c.traversals / maxTrav) * 5.6).toFixed(2)),
+        },
+        geometry,
+      };
+    }),
   };
 }
 
@@ -313,9 +403,30 @@ export function routeAccentColor(routeId?: string | null): string {
   return "#06b6d4";
 }
 
-export function buildTransitVehiclesGeoJson(
+/**
+ * Assigns every decoded GTFS-RT vehicle a guaranteed unique, non-empty `selectionKey`
+ * even when an upstream feed emits blank or duplicate `entity_id` values.
+ */
+export function normalizeTransitVehicles(
   vehicles: readonly GtfsRtVehicle[],
-  selectedEntityId?: string | null,
+): IndexedTransitVehicle[] {
+  const counts = new Map<string, number>();
+  return vehicles.map((v, idx) => {
+    const trimmed = v.entity_id.trim();
+    const base = trimmed.length > 0 ? trimmed : `vehicle-${idx}`;
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    const selectionKey = seen === 0 ? base : `${base}#${idx}`;
+    return {
+      ...v,
+      selectionKey,
+    };
+  });
+}
+
+export function buildTransitVehiclesGeoJson(
+  vehicles: readonly IndexedTransitVehicle[],
+  selectedKey?: string | null,
 ): GeoJSON.FeatureCollection {
   return {
     type: "FeatureCollection",
@@ -324,18 +435,19 @@ export function buildTransitVehiclesGeoJson(
       .map((v) => ({
         type: "Feature",
         properties: {
+          selection_key: v.selectionKey,
           entity_id: v.entity_id,
           route_id: v.route_id ?? "N/A",
-          label: v.label ?? v.vehicle_id ?? v.entity_id,
+          label: v.label ?? v.vehicle_id ?? (v.entity_id || v.selectionKey),
           trip_id: v.trip_id ?? "",
           bearing: v.bearing ?? null,
           speed_kmh: v.speed_mps != null ? Number((v.speed_mps * 3.6).toFixed(1)) : null,
           color: routeAccentColor(v.route_id),
-          selected: selectedEntityId === v.entity_id ? 1 : 0,
+          selected: selectedKey === v.selectionKey ? 1 : 0,
         },
         geometry: {
           type: "Point",
-          coordinates: [v.longitude, v.latitude],
+          coordinates: [v.longitude, clampMercatorLat(v.latitude)],
         },
       })),
   };

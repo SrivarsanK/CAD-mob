@@ -14,19 +14,20 @@ import { type BasemapId, getOverlayPalette } from "@/lib/map/basemaps";
 import {
   boundsKey,
   buildTransitVehiclesGeoJson,
+  clampMercatorLat,
   computeVehiclesBounds,
   emptyFeatureCollection,
+  type IndexedTransitVehicle,
 } from "@/lib/map/geometry";
-import type { GtfsRtVehicle } from "@/lib/wasm/types";
 
 interface TransitMapViewportProps {
-  vehicles: readonly GtfsRtVehicle[];
+  vehicles: readonly IndexedTransitVehicle[];
   feedKey: string;
   defaultCenter: [number, number];
   basemapId: BasemapId;
   onBasemapChange: (id: BasemapId) => void;
-  selectedVehicleId: string | null;
-  onSelectVehicle: (entityId: string | null) => void;
+  selectedVehicleKey: string | null;
+  onSelectVehicle: (selectionKey: string | null) => void;
   emptyNotice?: string;
 }
 
@@ -75,7 +76,7 @@ export default function TransitMapViewport({
   defaultCenter,
   basemapId,
   onBasemapChange,
-  selectedVehicleId,
+  selectedVehicleKey,
   onSelectVehicle,
   emptyNotice,
 }: TransitMapViewportProps) {
@@ -83,6 +84,7 @@ export default function TransitMapViewport({
   const vehicleBoundsSig = useMemo(() => boundsKey(vehicleBounds), [vehicleBounds]);
   const lastFittedFeedRef = useRef<string>("");
   const activePopupRef = useRef<maplibregl.Popup | null>(null);
+  const lastFlownVehicleRef = useRef<string | null>(null);
   const onSelectRef = useRef(onSelectVehicle);
 
   useEffect(() => {
@@ -97,6 +99,7 @@ export default function TransitMapViewport({
     containerRef,
     mapRef,
     styleRevision,
+    isStyleSynced,
     isLoadingStyle,
     webglUnavailable,
     resolved,
@@ -117,14 +120,14 @@ export default function TransitMapViewport({
     const map = mapRef.current;
     if (!map || styleRevision === 0) return;
     (map.getSource("transit-vehicles") as maplibregl.GeoJSONSource | undefined)?.setData(
-      buildTransitVehiclesGeoJson(vehicles, selectedVehicleId),
+      buildTransitVehiclesGeoJson(vehicles, selectedVehicleKey),
     );
-  }, [vehicles, selectedVehicleId, mapRef, styleRevision]);
+  }, [vehicles, selectedVehicleKey, mapRef, styleRevision]);
 
-  // Smooth auto-fitBounds whenever a new feed loads with vehicle coordinates
+  // Smooth auto-fitBounds whenever a new feed loads AND the target basemap style is active
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || styleRevision === 0) return;
+    if (!map || styleRevision === 0 || !isStyleSynced) return;
     const fitToken = `${feedKey}:${vehicleBoundsSig}`;
     if (lastFittedFeedRef.current === fitToken) return;
     const isInitial = lastFittedFeedRef.current === "";
@@ -139,27 +142,41 @@ export default function TransitMapViewport({
         duration: isInitial ? 0 : 500,
       });
     }
-  }, [feedKey, vehicleBounds, vehicleBoundsSig, defaultCenter, fitData, mapRef, styleRevision]);
-
-  const lastFlownVehicleRef = useRef<string | null>(null);
+  }, [
+    feedKey,
+    vehicleBounds,
+    vehicleBoundsSig,
+    defaultCenter,
+    fitData,
+    isStyleSynced,
+    mapRef,
+    styleRevision,
+  ]);
 
   // Fly to selected vehicle only when selection changes (never hijack camera on basemap switch)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || styleRevision === 0) return;
-    if (!selectedVehicleId) {
+    if (!selectedVehicleKey) {
       lastFlownVehicleRef.current = null;
       activePopupRef.current?.remove();
+      activePopupRef.current = null;
       return;
     }
-    if (lastFlownVehicleRef.current === selectedVehicleId) return;
+    if (lastFlownVehicleRef.current === selectedVehicleKey) return;
 
-    const target = vehicles.find((v) => v.entity_id === selectedVehicleId);
-    if (!target) return;
-    lastFlownVehicleRef.current = selectedVehicleId;
+    const target = vehicles.find((v) => v.selectionKey === selectedVehicleKey);
+    if (!target) {
+      lastFlownVehicleRef.current = null;
+      activePopupRef.current?.remove();
+      activePopupRef.current = null;
+      return;
+    }
+    lastFlownVehicleRef.current = selectedVehicleKey;
 
+    const clampedLat = clampMercatorLat(target.latitude);
     map.easeTo({
-      center: [target.longitude, target.latitude],
+      center: [target.longitude, clampedLat],
       zoom: Math.max(map.getZoom(), 13.8),
       duration: 500,
     });
@@ -168,7 +185,7 @@ export default function TransitMapViewport({
     const popupEl = document.createElement("div");
     const title = document.createElement("div");
     title.className = "font-semibold text-white mb-1";
-    title.textContent = `Route ${target.route_id ?? "N/A"} · ${target.label ?? target.vehicle_id ?? target.entity_id}`;
+    title.textContent = `Route ${target.route_id ?? "N/A"} · ${target.label ?? target.vehicle_id ?? (target.entity_id || target.selectionKey)}`;
 
     const speedLine = document.createElement("div");
     speedLine.className = "font-mono text-[11px] text-cyan-300";
@@ -183,13 +200,19 @@ export default function TransitMapViewport({
     coordLine.textContent = `${target.latitude.toFixed(5)}, ${target.longitude.toFixed(5)}`;
 
     popupEl.append(title, speedLine, coordLine);
-    activePopupRef.current = new maplibregl.Popup({ closeButton: false, maxWidth: "260px" })
-      .setLngLat([target.longitude, target.latitude])
+    // Keep popup lifecycle controlled directly by selection state (closeOnClick: false) so empty-map
+    // clicks clear selection atomically and re-clicking the same vehicle always reopens its popup.
+    activePopupRef.current = new maplibregl.Popup({
+      closeButton: false,
+      closeOnClick: false,
+      maxWidth: "260px",
+    })
+      .setLngLat([target.longitude, clampedLat])
       .setDOMContent(popupEl)
       .addTo(map);
-  }, [selectedVehicleId, vehicles, mapRef, styleRevision]);
+  }, [selectedVehicleKey, vehicles, mapRef, styleRevision]);
 
-  // Interactive click & hover on vehicle markers
+  // Interactive click & hover on vehicle markers (empty map click clears selection & popup)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || styleRevision === 0) return;
@@ -200,10 +223,13 @@ export default function TransitMapViewport({
         layers: ["transit-vehicles-dot"],
       });
       const first = hits[0];
-      if (!first) return;
-      const entityId = String(first.properties?.entity_id ?? "");
-      if (entityId) {
-        onSelectRef.current(entityId);
+      if (!first) {
+        onSelectRef.current(null);
+        return;
+      }
+      const key = String(first.properties?.selection_key ?? "");
+      if (key) {
+        onSelectRef.current(key);
       }
     };
 
@@ -220,9 +246,16 @@ export default function TransitMapViewport({
     return () => {
       map.off("click", handleClick);
       map.off("mousemove", handleMove);
-      activePopupRef.current?.remove();
     };
   }, [mapRef, styleRevision]);
+
+  // Dispose active vehicle popup only on unmount (preserves popup across basemap style switches)
+  useEffect(() => {
+    return () => {
+      activePopupRef.current?.remove();
+      activePopupRef.current = null;
+    };
+  }, []);
 
   if (webglUnavailable) {
     return (

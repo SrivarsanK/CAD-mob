@@ -88,6 +88,7 @@ export default function MobilityStudio() {
   const [drawMode, setDrawMode] = useState<DrawMode>("idle");
   const [drawSessionId, setDrawSessionId] = useState<number>(0);
   const [basemapId, setBasemapId] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
+  const [preferredOnlineBasemap, setPreferredOnlineBasemap] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
   const [resolvedProvider, setResolvedProvider] = useState<{
     name: string;
     isFallback: boolean;
@@ -114,6 +115,13 @@ export default function MobilityStudio() {
     setDrawMode((prev) => (prev === nextMode ? "idle" : nextMode));
   };
 
+  const handleBasemapChange = useCallback((nextId: BasemapId) => {
+    setBasemapId(nextId);
+    if (nextId !== "offline") {
+      setPreferredOnlineBasemap(nextId);
+    }
+  }, []);
+
   const handleResolvedProviderChange = useCallback((name: string, isFallback: boolean) => {
     setResolvedProvider((prev) =>
       prev.name === name && prev.isFallback === isFallback ? prev : { name, isFallback },
@@ -129,8 +137,9 @@ export default function MobilityStudio() {
       fmt: DatasetFormat;
       cfg: AnalysisConfig;
       closureZone: ClosureZone | null;
+      nextBasemap?: BasemapId;
     }) => {
-      const { gen, sampleId, label, payload, fmt, cfg, closureZone } = params;
+      const { gen, sampleId, label, payload, fmt, cfg, closureZone, nextBasemap } = params;
       if (!payload.trim()) {
         if (gen !== requestGenRef.current) return;
         setReport(null);
@@ -165,6 +174,7 @@ export default function MobilityStudio() {
         setRawInput(payload);
         setInputFormat(fmt);
         setConfig(cfg);
+        if (nextBasemap) setBasemapId(nextBasemap);
         setReport(res.data);
         setComputeMs(res.elapsedMs);
         setActiveClosureZone(closureZone);
@@ -222,6 +232,7 @@ export default function MobilityStudio() {
           fmt: sample.format,
           cfg: nextConfig,
           closureZone: null,
+          nextBasemap: preferredOnlineBasemap,
         });
       } catch (err) {
         if (gen !== requestGenRef.current) return;
@@ -229,7 +240,7 @@ export default function MobilityStudio() {
         setBusy(false);
       }
     },
-    [cancelDraw, config, executeAnalysisRun],
+    [cancelDraw, config, executeAnalysisRun, preferredOnlineBasemap],
   );
 
   // Initial engine metadata + default Porto sample load (shares requestGenRef to prevent race overwrite)
@@ -302,8 +313,8 @@ export default function MobilityStudio() {
         return;
       }
 
-      // Keep the user's active basemap so uploaded trajectories immediately render on real streets;
-      // Offline Grid remains one click away in the in-map switcher for strict tile-free privacy.
+      // Protect private uploaded bounds by switching to Offline Grid before fitting the camera.
+      // Users can explicitly opt in to overlay their local upload on real streets with one click.
       await executeAnalysisRun({
         gen,
         sampleId: "local",
@@ -312,6 +323,7 @@ export default function MobilityStudio() {
         fmt: "auto",
         cfg: config,
         closureZone: null,
+        nextBasemap: "offline",
       });
     } catch (err) {
       if (gen !== requestGenRef.current) return;
@@ -506,7 +518,7 @@ export default function MobilityStudio() {
               Drop GeoJSON, Porto CSV, T-Drive CSV, or GTFS File
             </div>
             <div className="text-xs text-claude-text-secondary font-mono">
-              Parsed 100% locally in Rust WebAssembly (switch to Offline Grid anytime for zero tile calls)
+              Parsed 100% locally in Rust WebAssembly (opens on Offline Grid first; opt in to streets anytime)
             </div>
           </div>
         </div>
@@ -750,13 +762,31 @@ export default function MobilityStudio() {
             </div>
           </div>
 
+          {activeSampleId === "local" && basemapId === "offline" && report && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-100">
+              <div className="inline-flex items-center gap-2">
+                <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
+                <span>
+                  Local dataset isolated on Offline Grid (0 external tile requests). Ready to view on real streets?
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleBasemapChange(preferredOnlineBasemap)}
+                className="px-3 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-100 font-semibold transition-colors"
+              >
+                Enable Street Basemap
+              </button>
+            </div>
+          )}
+
           <div className="flex-1 min-h-[480px]">
             <MapLibreViewport
               report={report}
               closureImpact={closureImpact}
               layers={layers}
               basemapId={basemapId}
-              onBasemapChange={setBasemapId}
+              onBasemapChange={handleBasemapChange}
               onResolvedProviderChange={handleResolvedProviderChange}
               drawMode={drawMode}
               drawSessionId={drawSessionId}

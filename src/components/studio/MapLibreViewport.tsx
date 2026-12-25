@@ -308,6 +308,7 @@ export default function MapLibreViewport({
     containerRef,
     mapRef,
     styleRevision,
+    isStyleSynced,
     isLoadingStyle,
     webglUnavailable,
     resolved,
@@ -448,9 +449,16 @@ export default function MapLibreViewport({
     return () => {
       map.off("click", handleMapClick);
       map.off("mousemove", handleMouseMove);
-      activePopupRef.current?.remove();
     };
   }, [mapRef, styleRevision]);
+
+  // Dispose active studio popup only on unmount
+  useEffect(() => {
+    return () => {
+      activePopupRef.current?.remove();
+      activePopupRef.current = null;
+    };
+  }, []);
 
   // Update cursor immediately when toggling draw mode
   useEffect(() => {
@@ -484,14 +492,15 @@ export default function MapLibreViewport({
     );
   }, [report, closureImpact, mapRef, styleRevision]);
 
-  // Smooth auto-fitBounds ONLY when loaded dataset bounds change (never when switching basemap or drawing closures)
+  // Smooth auto-fitBounds ONLY when loaded dataset bounds change AND the target basemap style is active
+  // (prevents private local upload bounds from driving external tiles before Offline Grid is applied).
   useEffect(() => {
-    if (styleRevision === 0 || !currentBoundsKey) return;
+    if (styleRevision === 0 || !isStyleSynced || !currentBoundsKey) return;
     if (lastFittedBoundsKeyRef.current === currentBoundsKey) return;
     const isInitialFit = lastFittedBoundsKeyRef.current === "";
     lastFittedBoundsKeyRef.current = currentBoundsKey;
     fitData(isInitialFit ? 0 : 600);
-  }, [currentBoundsKey, fitData, styleRevision]);
+  }, [currentBoundsKey, fitData, isStyleSynced, styleRevision]);
 
   // Sync draft drawing vertices
   useEffect(() => {

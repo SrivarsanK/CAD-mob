@@ -5,6 +5,7 @@ import {
   buildOfflineGridStyle,
   DEFAULT_BASEMAP_ID,
   getBasemapDefinition,
+  getMapLibreWorkerUrl,
   getOverlayPalette,
   resolveBasemapProvider,
 } from "@/lib/map/basemaps";
@@ -16,7 +17,9 @@ import {
   computeBoundsFromPoints,
   computeVehiclesBounds,
   normalizeBounds,
+  normalizeTransitVehicles,
   routeAccentColor,
+  splitArcAtAntimeridian,
 } from "@/lib/map/geometry";
 import { OFFLINE_GTFS_RT_SNAPSHOT } from "@/lib/transit/feeds";
 import type { AnalysisReport } from "@/lib/wasm/types";
@@ -43,6 +46,11 @@ describe("Zero-key multi-provider basemap architecture", () => {
     const light = resolveBasemapProvider("light", 0);
     expect(light.provider.style).toBe("https://tiles.openfreemap.org/styles/positron");
     expect(light.definition.tone).toBe("light");
+  });
+
+  it("versions the static MapLibre worker URL so upgrades bust stale browser caches", () => {
+    const workerUrl = getMapLibreWorkerUrl();
+    expect(workerUrl).toMatch(/^\/maplibre\/maplibre-gl-worker\.mjs\?v=\d+\.\d+/);
   });
 
   it("excludes API-key-gated CARTO endpoints and resolves clean fallback chains ending in Offline Grid", () => {
@@ -104,6 +112,56 @@ describe("Map geometry, curved OD arcs, bounds, and transit layers", () => {
     expect(ab[6]).not.toEqual(ba[6]);
   });
 
+  it("unwraps dateline-crossing corridors and splits cleanly at the antimeridian", () => {
+    const unwrapped = buildCurvedArc([-179, 60], [179, 60], 16);
+    for (const [, lat] of unwrapped) {
+      expect(lat).toBeGreaterThanOrEqual(-85);
+      expect(lat).toBeLessThanOrEqual(85);
+      expect(Math.abs(lat - 60)).toBeLessThan(2);
+    }
+
+    const parts = splitArcAtAntimeridian(unwrapped);
+    expect(parts.length).toBe(2);
+    for (const segment of parts) {
+      for (const [lon, lat] of segment) {
+        expect(lon).toBeGreaterThanOrEqual(-180);
+        expect(lon).toBeLessThanOrEqual(180);
+        expect(lat).toBeGreaterThanOrEqual(-85);
+        expect(lat).toBeLessThanOrEqual(85);
+      }
+    }
+
+    const fc = buildCorridorsGeoJson({
+      corridors: [
+        {
+          from_cell: "a",
+          to_cell: "b",
+          from_center: [-179, 60],
+          to_center: [179, 60],
+          traversals: 5,
+          unique_trips: 5,
+        },
+      ],
+    } as AnalysisReport);
+    expect(fc.features[0].geometry.type).toBe("MultiLineString");
+  });
+
+  it("validates geographic latitudes through +/-90 and clamps Mercator bounds to +/-85", () => {
+    const polarBounds = normalizeBounds(0, 84, 1, 86);
+    expect(polarBounds).toEqual([
+      [0, 84],
+      [1, 85],
+    ]);
+
+    const southPolar = normalizeBounds(-2, -89.5, -1, -88);
+    expect(southPolar).not.toBeNull();
+    expect(southPolar![0][1]).toBe(-85);
+    expect(southPolar![1][1]).toBeGreaterThan(-85);
+    expect(southPolar![1][1]).toBeLessThanOrEqual(85);
+
+    expect(normalizeBounds(0, 91, 1, 80)).toBeNull();
+  });
+
   it("filters invalid coordinates and pads single-point bounds safely", () => {
     const padded = normalizeBounds(-71.06, 42.35, -71.06, 42.35);
     expect(padded).not.toBeNull();
@@ -120,6 +178,24 @@ describe("Map geometry, curved OD arcs, bounds, and transit layers", () => {
       [-71.05, 42.37],
     ]);
     expect(boundsKey(computed)).toBe("-71.09000,42.35000,-71.05000,42.37000");
+  });
+
+  it("normalizes empty and duplicate transit vehicle entity_ids into unique selection keys", () => {
+    const raw = [
+      { entity_id: "", latitude: 42.35, longitude: -71.06, route_id: "Red" },
+      { entity_id: "dup", latitude: 42.36, longitude: -71.07, route_id: "Orange" },
+      { entity_id: "dup", latitude: 42.37, longitude: -71.08, route_id: "Green-B" },
+    ];
+    const indexed = normalizeTransitVehicles(raw);
+    const keys = indexed.map((v) => v.selectionKey);
+    expect(keys.every((k) => k.length > 0)).toBe(true);
+    expect(new Set(keys).size).toBe(3);
+
+    const fc = buildTransitVehiclesGeoJson(indexed, keys[2]);
+    expect(fc.features).toHaveLength(3);
+    expect(fc.features[2].properties?.selection_key).toBe(keys[2]);
+    expect(fc.features[2].properties?.selected).toBe(1);
+    expect(fc.features[1].properties?.selected).toBe(0);
   });
 
   it("converts corridors to curved LineStrings and maps transit vehicles with route accents", () => {
@@ -145,11 +221,9 @@ describe("Map geometry, curved OD arcs, bounds, and transit layers", () => {
     const vehiclesBounds = computeVehiclesBounds(OFFLINE_GTFS_RT_SNAPSHOT.vehicles);
     expect(vehiclesBounds).not.toBeNull();
 
-    const vehiclesFc = buildTransitVehiclesGeoJson(
-      OFFLINE_GTFS_RT_SNAPSHOT.vehicles,
-      OFFLINE_GTFS_RT_SNAPSHOT.vehicles[0].entity_id,
-    );
-    expect(vehiclesFc.features).toHaveLength(OFFLINE_GTFS_RT_SNAPSHOT.vehicles.length);
+    const indexed = normalizeTransitVehicles(OFFLINE_GTFS_RT_SNAPSHOT.vehicles);
+    const vehiclesFc = buildTransitVehiclesGeoJson(indexed, indexed[0].selectionKey);
+    expect(vehiclesFc.features).toHaveLength(indexed.length);
     expect(vehiclesFc.features[0].properties?.selected).toBe(1);
     expect(routeAccentColor("Red")).toBe("#ef4444");
     expect(routeAccentColor("Green-C")).toBe("#22c55e");
