@@ -6,6 +6,7 @@ import {
   type BasemapId,
   buildOfflineGraticuleGeoJson,
   ensureMapLibreWorker,
+  isPrimaryBasemapSourceLoaded,
   isWebGLSupported,
   OFFLINE_GRATICULE_SOURCE_ID,
   resolveBasemapProvider,
@@ -66,6 +67,7 @@ export function useResilientMap({
   const onStyleReadyRef = useRef(onStyleReady);
   const basemapIdRef = useRef(basemapId);
   const providerIdRef = useRef(resolved.provider.id);
+  const primarySourceIdRef = useRef(resolved.provider.primarySourceId);
   const fallbackIndexRef = useRef(activeFallbackIndex);
   const canFallbackRef = useRef(resolved.canFallbackFurther);
   const appliedProviderKeyRef = useRef<string>("");
@@ -85,9 +87,16 @@ export function useResilientMap({
   useEffect(() => {
     basemapIdRef.current = basemapId;
     providerIdRef.current = resolved.provider.id;
+    primarySourceIdRef.current = resolved.provider.primarySourceId;
     fallbackIndexRef.current = activeFallbackIndex;
     canFallbackRef.current = resolved.canFallbackFurther;
-  }, [basemapId, resolved.provider.id, activeFallbackIndex, resolved.canFallbackFurther]);
+  }, [
+    basemapId,
+    resolved.provider.id,
+    resolved.provider.primarySourceId,
+    activeFallbackIndex,
+    resolved.canFallbackFurther,
+  ]);
 
   useEffect(() => {
     initialCenterRef.current = initialCenter;
@@ -155,6 +164,7 @@ export function useResilientMap({
     const initialKey = `${initialResolved.definition.id}:${initialResolved.resolvedIndex}`;
     appliedProviderKeyRef.current = initialKey;
     providerIdRef.current = initialResolved.provider.id;
+    primarySourceIdRef.current = initialResolved.provider.primarySourceId;
     basemapLoadedForCurrentRef.current = false;
     pendingFallbackRef.current = false;
     tileErrorsRef.current = 0;
@@ -202,8 +212,14 @@ export function useResilientMap({
 
     const handleSourceData = (ev: maplibregl.MapSourceDataEvent) => {
       if (basemapLoadedForCurrentRef.current) return;
-      if (!ev.isSourceLoaded) return;
-      if (isOverlaySource(ev.sourceId)) return;
+      if (
+        !isPrimaryBasemapSourceLoaded(
+          { primarySourceId: primarySourceIdRef.current },
+          ev,
+        )
+      ) {
+        return;
+      }
       markBasemapReady();
     };
 
@@ -288,6 +304,7 @@ export function useResilientMap({
 
     appliedProviderKeyRef.current = nextKey;
     providerIdRef.current = resolved.provider.id;
+    primarySourceIdRef.current = resolved.provider.primarySourceId;
     basemapLoadedForCurrentRef.current = false;
     pendingFallbackRef.current = false;
     tileErrorsRef.current = 0;
@@ -305,6 +322,7 @@ export function useResilientMap({
     clearWatchdog,
     resolved.definition.id,
     resolved.provider.id,
+    resolved.provider.primarySourceId,
     resolved.provider.style,
     resolved.resolvedIndex,
     startWatchdog,

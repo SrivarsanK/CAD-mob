@@ -27,6 +27,10 @@ interface TransitApiResponse {
   };
 }
 
+type DisplayedFeed =
+  | { kind: "preset"; presetId: string }
+  | { kind: "custom"; url: string };
+
 const MAX_DISPLAYED_ROWS = 40;
 
 const PRESET_CENTERS: Record<string, [number, number]> = {
@@ -38,7 +42,10 @@ const PRESET_CENTERS: Record<string, [number, number]> = {
 export default function TransitPage() {
   const [selectedPreset, setSelectedPreset] = useState<string>(PUBLIC_GTFS_RT_PRESETS[0].id);
   const [customUrl, setCustomUrl] = useState<string>("");
-  const [isCustomFeedActive, setIsCustomFeedActive] = useState<boolean>(false);
+  const [displayedFeed, setDisplayedFeed] = useState<DisplayedFeed>({
+    kind: "preset",
+    presetId: PUBLIC_GTFS_RT_PRESETS[0].id,
+  });
   const [allowOnlineTilesForCustom, setAllowOnlineTilesForCustom] = useState<boolean>(false);
   const [result, setResult] = useState<TransitApiResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -50,6 +57,8 @@ export default function TransitPage() {
   const requestIdRef = useRef<number>(0);
   const basemapUserChangeSeqRef = useRef<number>(0);
   const preferredOnlineBasemapRef = useRef<BasemapId>(DEFAULT_BASEMAP_ID);
+  const displayedFeedRef = useRef<DisplayedFeed>(displayedFeed);
+  const allowOnlineTilesRef = useRef<boolean>(false);
 
   const handleBasemapChange = useCallback((nextId: BasemapId) => {
     basemapUserChangeSeqRef.current += 1;
@@ -57,16 +66,46 @@ export default function TransitPage() {
     if (nextId !== "offline") {
       preferredOnlineBasemapRef.current = nextId;
       setPreferredOnlineBasemap(nextId);
+      // Record explicit online-basemap consent for the currently displayed custom feed so
+      // subsequent refreshes preserve the user's choice until unchecked or URL changes.
+      if (displayedFeedRef.current.kind === "custom") {
+        allowOnlineTilesRef.current = true;
+        setAllowOnlineTilesForCustom(true);
+      }
+    } else if (displayedFeedRef.current.kind === "custom") {
+      allowOnlineTilesRef.current = false;
+      setAllowOnlineTilesForCustom(false);
     }
   }, []);
+
+  const handleCustomTilePermissionChange = (checked: boolean) => {
+    allowOnlineTilesRef.current = checked;
+    setAllowOnlineTilesForCustom(checked);
+    if (!checked && displayedFeedRef.current.kind === "custom") {
+      basemapUserChangeSeqRef.current += 1;
+      setBasemapId("offline");
+    }
+  };
+
+  const handleCustomUrlInputChange = (nextVal: string) => {
+    setCustomUrl(nextVal);
+    // Reset online-tile permission whenever the user changes the custom feed URL so a
+    // previous feed's authorization never carries over silently to a replacement URL.
+    const displayedCustomUrl =
+      displayedFeedRef.current.kind === "custom" ? displayedFeedRef.current.url : null;
+    if (nextVal.trim() !== displayedCustomUrl && allowOnlineTilesRef.current) {
+      allowOnlineTilesRef.current = false;
+      setAllowOnlineTilesForCustom(false);
+    }
+  };
 
   const startRequest = useCallback(
     async (
       query: string,
+      targetFeed: DisplayedFeed,
       options?: {
-        nextBasemap?: BasemapId;
         expectedBasemapSeq?: number;
-        forceBasemap?: boolean;
+        restoreOnlineForPreset?: boolean;
       },
     ) => {
       abortRef.current?.abort();
@@ -78,14 +117,28 @@ export default function TransitPage() {
         const res = await fetch(`/api/transit?${query}`, { signal: controller.signal });
         const json = (await res.json()) as TransitApiResponse;
         if (reqId !== requestIdRef.current) return;
-        if (
-          options?.nextBasemap &&
-          (options.forceBasemap ||
-            options.expectedBasemapSeq === undefined ||
+
+        displayedFeedRef.current = targetFeed;
+        setDisplayedFeed(targetFeed);
+
+        if (targetFeed.kind === "custom") {
+          // Re-check live permission at response time so unchecking mid-request still enforces Offline Grid.
+          if (!allowOnlineTilesRef.current) {
+            setBasemapId("offline");
+          } else if (
+            options?.expectedBasemapSeq === undefined ||
+            basemapUserChangeSeqRef.current === options.expectedBasemapSeq
+          ) {
+            setBasemapId(preferredOnlineBasemapRef.current);
+          }
+        } else if (
+          options?.restoreOnlineForPreset &&
+          (options.expectedBasemapSeq === undefined ||
             basemapUserChangeSeqRef.current === options.expectedBasemapSeq)
         ) {
-          setBasemapId(options.nextBasemap);
+          setBasemapId(preferredOnlineBasemapRef.current);
         }
+
         setResult(json);
         setSelectedVehicleKey(null);
         setLoading(false);
@@ -133,52 +186,83 @@ export default function TransitPage() {
 
   const triggerFeedLoad = (
     query: string,
+    targetFeed: DisplayedFeed,
     options?: {
-      nextBasemap?: BasemapId;
       expectedBasemapSeq?: number;
-      forceBasemap?: boolean;
+      restoreOnlineForPreset?: boolean;
     },
   ) => {
     setLoading(true);
-    void startRequest(query, options);
-  };
-
-  const resolveCustomFeedBasemapOptions = () => {
-    const basemapSeqAtStart = basemapUserChangeSeqRef.current;
-    if (!allowOnlineTilesForCustom) {
-      return { nextBasemap: "offline" as const, forceBasemap: true };
-    }
-    return {
-      nextBasemap: preferredOnlineBasemapRef.current,
-      expectedBasemapSeq: basemapSeqAtStart,
-    };
+    void startRequest(query, targetFeed, options);
   };
 
   const handleSelectPreset = (presetId: string) => {
     const basemapSeqAtStart = basemapUserChangeSeqRef.current;
+    const leavingCustom = displayedFeedRef.current.kind === "custom";
     setCustomUrl("");
-    setIsCustomFeedActive(false);
     setSelectedPreset(presetId);
     setSelectedVehicleKey(null);
-    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`, {
-      nextBasemap: preferredOnlineBasemapRef.current,
+
+    if (leavingCustom) {
+      // Clear stale custom fleet geometry immediately before the preset arrives so choosing an
+      // online basemap during the transition jumps straight to the public preset center instead
+      // of sending tile coordinates for the previous custom fleet.
+      setResult(null);
+      displayedFeedRef.current = { kind: "preset", presetId };
+      setDisplayedFeed({ kind: "preset", presetId });
+      allowOnlineTilesRef.current = false;
+      setAllowOnlineTilesForCustom(false);
+    }
+
+    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`, { kind: "preset", presetId }, {
       expectedBasemapSeq: basemapSeqAtStart,
+      restoreOnlineForPreset: true,
     });
   };
 
   const handleCustomSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customUrl.trim()) return;
-    setIsCustomFeedActive(true);
+    const trimmed = customUrl.trim();
+    if (!trimmed) return;
+    const basemapSeqAtStart = basemapUserChangeSeqRef.current;
+    const targetFeed: DisplayedFeed = { kind: "custom", url: trimmed };
+    displayedFeedRef.current = targetFeed;
+    setDisplayedFeed(targetFeed);
+    setResult(null);
     setSelectedVehicleKey(null);
-    // Keep custom feed locations isolated on Offline Grid unless the user explicitly opted in
-    // to driving external basemap tiles with the decoded coordinates.
-    triggerFeedLoad(
-      `url=${encodeURIComponent(customUrl.trim())}`,
-      resolveCustomFeedBasemapOptions(),
-    );
+    if (!allowOnlineTilesRef.current) {
+      setBasemapId("offline");
+    }
+    triggerFeedLoad(`url=${encodeURIComponent(trimmed)}`, targetFeed, {
+      expectedBasemapSeq: basemapSeqAtStart,
+    });
   };
 
+  const handleRefresh = () => {
+    if (displayedFeed.kind === "custom") {
+      const targetUrl = customUrl.trim() || displayedFeed.url;
+      const basemapSeqAtStart = basemapUserChangeSeqRef.current;
+      const targetFeed: DisplayedFeed = { kind: "custom", url: targetUrl };
+      if (targetUrl !== displayedFeed.url) {
+        displayedFeedRef.current = targetFeed;
+        setDisplayedFeed(targetFeed);
+        setResult(null);
+      }
+      if (!allowOnlineTilesRef.current) {
+        setBasemapId("offline");
+      }
+      triggerFeedLoad(`url=${encodeURIComponent(targetUrl)}`, targetFeed, {
+        expectedBasemapSeq: basemapSeqAtStart,
+      });
+    } else {
+      triggerFeedLoad(`preset=${encodeURIComponent(selectedPreset)}`, {
+        kind: "preset",
+        presetId: selectedPreset,
+      });
+    }
+  };
+
+  const isCustomFeedDisplayed = displayedFeed.kind === "custom";
   const indexedVehicles = useMemo(
     () => normalizeTransitVehicles(result?.data?.vehicles ?? []),
     [result?.data?.vehicles],
@@ -208,16 +292,7 @@ export default function TransitPage() {
 
         <button
           type="button"
-          onClick={() => {
-            if (isCustomFeedActive && customUrl.trim()) {
-              triggerFeedLoad(
-                `url=${encodeURIComponent(customUrl.trim())}`,
-                resolveCustomFeedBasemapOptions(),
-              );
-            } else {
-              triggerFeedLoad(`preset=${encodeURIComponent(selectedPreset)}`);
-            }
-          }}
+          onClick={handleRefresh}
           disabled={loading}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white shrink-0"
         >
@@ -235,7 +310,7 @@ export default function TransitPage() {
               type="button"
               onClick={() => handleSelectPreset(preset.id)}
               className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
-                !isCustomFeedActive && selectedPreset === preset.id
+                !isCustomFeedDisplayed && selectedPreset === preset.id
                   ? "bg-claude-accent text-white border-claude-accent"
                   : "bg-white/[0.04] text-claude-text-secondary border-white/10 hover:text-white"
               }`}
@@ -254,7 +329,7 @@ export default function TransitPage() {
               id="custom-gtfs-rt-url"
               type="url"
               value={customUrl}
-              onChange={(e) => setCustomUrl(e.target.value)}
+              onChange={(e) => handleCustomUrlInputChange(e.target.value)}
               placeholder="Custom public HTTPS GTFS-RT .pb URL (private/loopback/metadata IPs blocked)"
               className="flex-1 rounded-xl bg-black/40 border border-white/15 px-3.5 py-2 text-base sm:text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-claude-accent"
             />
@@ -270,11 +345,11 @@ export default function TransitPage() {
             <input
               type="checkbox"
               checked={allowOnlineTilesForCustom}
-              onChange={(e) => setAllowOnlineTilesForCustom(e.target.checked)}
+              onChange={(e) => handleCustomTilePermissionChange(e.target.checked)}
               className="rounded border-white/25 bg-black/40 text-claude-accent focus:ring-claude-accent"
             />
             <span>
-              Allow custom feed bounds to load online street tiles (unchecked uses Offline Grid for zero third-party tile calls)
+              Allow custom feed bounds to load online street tiles (unchecked enforces Offline Grid with zero third-party tile calls)
             </span>
           </label>
         </form>
@@ -320,7 +395,7 @@ export default function TransitPage() {
           </span>
         </div>
 
-        {isCustomFeedActive && basemapId === "offline" && indexedVehicles.length > 0 && (
+        {isCustomFeedDisplayed && basemapId === "offline" && indexedVehicles.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-100">
             <div className="inline-flex items-center gap-2">
               <ShieldCheck size={14} className="text-emerald-400 shrink-0" />

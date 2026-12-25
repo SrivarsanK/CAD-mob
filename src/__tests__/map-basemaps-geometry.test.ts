@@ -7,6 +7,7 @@ import {
   getBasemapDefinition,
   getMapLibreWorkerUrl,
   getOverlayPalette,
+  isPrimaryBasemapSourceLoaded,
   resolveBasemapProvider,
 } from "@/lib/map/basemaps";
 import {
@@ -96,6 +97,46 @@ describe("Zero-key multi-provider basemap architecture", () => {
     expect(darkPalette.tripLineColor).not.toBe(lightPalette.tripLineColor);
     expect(lightPalette.corridorCasingColor).toBe("#ffffff");
     expect(satPalette.corridorCasingColor).toBe("#090d16");
+  });
+
+  it("requires primary basemap source data before clearing the watchdog when reference labels load first", () => {
+    const satellite = resolveBasemapProvider("satellite", 0).provider;
+    expect(satellite.primarySourceId).toBe("esri-world-imagery");
+
+    // Reference boundary labels loading while imagery tiles stall must NOT clear the watchdog
+    expect(
+      isPrimaryBasemapSourceLoaded(satellite, {
+        sourceId: "esri-boundaries-ref",
+        isSourceLoaded: true,
+      }),
+    ).toBe(false);
+    expect(
+      isPrimaryBasemapSourceLoaded(satellite, {
+        sourceId: "esri-world-imagery",
+        isSourceLoaded: false,
+      }),
+    ).toBe(false);
+    expect(
+      isPrimaryBasemapSourceLoaded(satellite, {
+        sourceId: "esri-world-imagery",
+        isSourceLoaded: true,
+      }),
+    ).toBe(true);
+
+    const darkFallback = resolveBasemapProvider("dark", 1).provider;
+    expect(darkFallback.primarySourceId).toBe("esri-dark-base");
+    expect(
+      isPrimaryBasemapSourceLoaded(darkFallback, {
+        sourceId: "esri-dark-ref",
+        isSourceLoaded: true,
+      }),
+    ).toBe(false);
+    expect(
+      isPrimaryBasemapSourceLoaded(darkFallback, {
+        sourceId: "esri-dark-base",
+        isSourceLoaded: true,
+      }),
+    ).toBe(true);
   });
 });
 

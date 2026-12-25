@@ -8,6 +8,7 @@ export interface BasemapProvider {
   id: string;
   name: string;
   attribution: string;
+  primarySourceId: string;
   style: string | StyleSpecification;
 }
 
@@ -261,6 +262,7 @@ const OSM_RASTER_PROVIDER: BasemapProvider = {
   id: "osm-raster",
   name: "OpenStreetMap Raster",
   attribution: "&copy; OpenStreetMap contributors",
+  primarySourceId: "osm-standard",
   style: makeRasterStyle({
     sourceId: "osm-standard",
     tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
@@ -274,6 +276,7 @@ const ESRI_DARK_GRAY_PROVIDER: BasemapProvider = {
   id: "esri-dark-gray",
   name: "Esri Dark Gray Canvas",
   attribution: "Tiles &copy; Esri, HERE, Garmin, OpenStreetMap contributors",
+  primarySourceId: "esri-dark-base",
   style: makeRasterStyle({
     sourceId: "esri-dark-base",
     tiles: [
@@ -298,6 +301,7 @@ const ESRI_LIGHT_GRAY_PROVIDER: BasemapProvider = {
   id: "esri-light-gray",
   name: "Esri Light Gray Canvas",
   attribution: "Tiles &copy; Esri, HERE, Garmin, OpenStreetMap contributors",
+  primarySourceId: "esri-light-base",
   style: makeRasterStyle({
     sourceId: "esri-light-base",
     tiles: [
@@ -322,6 +326,7 @@ const ESRI_STREET_PROVIDER: BasemapProvider = {
   id: "esri-street",
   name: "Esri World Street Map",
   attribution: "Tiles &copy; Esri, OpenStreetMap contributors",
+  primarySourceId: "esri-world-street",
   style: makeRasterStyle({
     sourceId: "esri-world-street",
     tiles: [
@@ -337,6 +342,7 @@ const ESRI_SATELLITE_PROVIDER: BasemapProvider = {
   id: "esri-satellite",
   name: "Esri World Imagery",
   attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics",
+  primarySourceId: "esri-world-imagery",
   style: makeRasterStyle({
     sourceId: "esri-world-imagery",
     tiles: [
@@ -361,6 +367,7 @@ const OFFLINE_GRID_PROVIDER: BasemapProvider = {
   id: "offline-grid",
   name: "Offline Coordinate Grid",
   attribution: "Private Local Canvas (0 external tile calls)",
+  primarySourceId: OFFLINE_GRATICULE_SOURCE_ID,
   style: buildOfflineGridStyle(),
 };
 
@@ -376,6 +383,7 @@ export const BASEMAP_DEFINITIONS: readonly BasemapDefinition[] = [
         id: "openfreemap-dark",
         name: "OpenFreeMap Dark",
         attribution: "&copy; OpenFreeMap &copy; OpenMapTiles &copy; OpenStreetMap contributors",
+        primarySourceId: "openmaptiles",
         style: "https://tiles.openfreemap.org/styles/dark",
       },
       ESRI_DARK_GRAY_PROVIDER,
@@ -394,6 +402,7 @@ export const BASEMAP_DEFINITIONS: readonly BasemapDefinition[] = [
         id: "openfreemap-liberty",
         name: "OpenFreeMap Liberty",
         attribution: "&copy; OpenFreeMap &copy; OpenMapTiles &copy; OpenStreetMap contributors",
+        primarySourceId: "openmaptiles",
         style: "https://tiles.openfreemap.org/styles/liberty",
       },
       OSM_RASTER_PROVIDER,
@@ -412,6 +421,7 @@ export const BASEMAP_DEFINITIONS: readonly BasemapDefinition[] = [
         id: "openfreemap-positron",
         name: "OpenFreeMap Positron",
         attribution: "&copy; OpenFreeMap &copy; OpenMapTiles &copy; OpenStreetMap contributors",
+        primarySourceId: "openmaptiles",
         style: "https://tiles.openfreemap.org/styles/positron",
       },
       ESRI_LIGHT_GRAY_PROVIDER,
@@ -436,6 +446,18 @@ export const BASEMAP_DEFINITIONS: readonly BasemapDefinition[] = [
     providers: [OFFLINE_GRID_PROVIDER],
   },
 ] as const;
+
+/**
+ * Only the active provider's primary source (e.g. `esri-world-imagery` for Satellite,
+ * `openmaptiles` for OpenFreeMap) satisfies basemap readiness so secondary reference/label
+ * overlays loading alone cannot cancel the fallback watchdog while primary imagery stalls.
+ */
+export function isPrimaryBasemapSourceLoaded(
+  provider: Pick<BasemapProvider, "primarySourceId">,
+  event: { sourceId?: string; isSourceLoaded?: boolean },
+): boolean {
+  return Boolean(event.isSourceLoaded) && event.sourceId === provider.primarySourceId;
+}
 
 export function getBasemapDefinition(id: BasemapId): BasemapDefinition {
   return BASEMAP_DEFINITIONS.find((b) => b.id === id) ?? BASEMAP_DEFINITIONS[0];
