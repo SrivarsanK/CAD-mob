@@ -86,6 +86,15 @@ export default function TransitPage() {
     if (checked && targetUrl) {
       authorizedCustomUrlRef.current = targetUrl;
       setAuthorizedCustomUrl(targetUrl);
+      // If granting consent to a different draft URL replaces the displayed custom feed's grant,
+      // immediately enforce Offline Grid for the still-displayed feed too.
+      if (
+        displayedFeedRef.current.kind === "custom" &&
+        displayedFeedRef.current.url !== targetUrl
+      ) {
+        basemapUserChangeSeqRef.current += 1;
+        setBasemapId("offline");
+      }
     } else {
       authorizedCustomUrlRef.current = null;
       setAuthorizedCustomUrl(null);
@@ -215,22 +224,23 @@ export default function TransitPage() {
   const handleSelectPreset = (presetId: string) => {
     const basemapSeqAtStart = basemapUserChangeSeqRef.current;
     const leavingCustom = displayedFeedRef.current.kind === "custom";
+    const nextFeed: DisplayedFeed = { kind: "preset", presetId };
     setCustomUrl("");
     setSelectedPreset(presetId);
+    displayedFeedRef.current = nextFeed;
+    setDisplayedFeed(nextFeed);
     setSelectedVehicleKey(null);
 
     if (leavingCustom) {
       // Clear stale custom fleet geometry and increment ownershipEpoch so the map snaps
       // synchronously to the public preset center even if the outgoing custom feed was online.
       setResult(null);
-      displayedFeedRef.current = { kind: "preset", presetId };
-      setDisplayedFeed({ kind: "preset", presetId });
       authorizedCustomUrlRef.current = null;
       setAuthorizedCustomUrl(null);
       setOwnershipEpoch((n) => n + 1);
     }
 
-    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`, { kind: "preset", presetId }, {
+    triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`, nextFeed, {
       expectedBasemapSeq: basemapSeqAtStart,
       restoreOnlineForPreset: true,
     });
@@ -266,7 +276,7 @@ export default function TransitPage() {
     });
   };
 
-  // Refresh Feed always reloads the currently displayed feed (preset or custom).
+  // Refresh Active Feed always reloads the currently displayed feed (preset or custom).
   // Submitting a newly typed custom URL is handled explicitly by Decode Feed.
   const handleRefresh = () => {
     if (displayedFeed.kind === "custom") {
@@ -279,11 +289,19 @@ export default function TransitPage() {
         expectedBasemapSeq: basemapSeqAtStart,
       });
     } else {
+      setSelectedPreset(displayedFeed.presetId);
       triggerFeedLoad(`preset=${encodeURIComponent(displayedFeed.presetId)}`, displayedFeed);
     }
   };
 
   const isCustomFeedDisplayed = displayedFeed.kind === "custom";
+  // Derive the effective basemap directly from the displayed custom feed's own URL authorization
+  // so no grant replacement or state transition can ever leave an unauthorized custom fleet online.
+  const effectiveBasemapId: BasemapId =
+    displayedFeed.kind === "custom" &&
+    !isCustomFeedAuthorized(authorizedCustomUrl, displayedFeed.url)
+      ? "offline"
+      : basemapId;
   const checkboxTargetUrl =
     customUrl.trim() || (displayedFeed.kind === "custom" ? displayedFeed.url : "");
   const isCheckboxChecked = isCustomFeedAuthorized(authorizedCustomUrl, checkboxTargetUrl);
@@ -425,7 +443,7 @@ export default function TransitPage() {
           </span>
         </div>
 
-        {isCustomFeedDisplayed && basemapId === "offline" && indexedVehicles.length > 0 && (
+        {isCustomFeedDisplayed && effectiveBasemapId === "offline" && indexedVehicles.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-100">
             <div className="inline-flex items-center gap-2">
               <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
@@ -448,7 +466,7 @@ export default function TransitPage() {
           feedKey={feedKey}
           defaultCenter={defaultCenter}
           ownershipEpoch={ownershipEpoch}
-          basemapId={basemapId}
+          basemapId={effectiveBasemapId}
           onBasemapChange={handleBasemapChange}
           selectedVehicleKey={selectedVehicleKey}
           onSelectVehicle={setSelectedVehicleKey}

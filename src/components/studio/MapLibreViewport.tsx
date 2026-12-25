@@ -495,15 +495,17 @@ export default function MapLibreViewport({
     );
   }, [report, closureImpact, mapRef, styleRevision]);
 
-  // Smooth auto-fitBounds ONLY when loaded dataset bounds change AND the target basemap style is active
-  // (prevents private local upload bounds from driving external tiles before Offline Grid is applied).
+  // Smooth auto-fitBounds ONLY when loaded dataset bounds or dataset ownership change AND
+  // the target basemap style is active (prevents refitting on ordinary basemap switches while
+  // ensuring newly owned datasets with matching bounds still fit after an ownership camera snap).
   useEffect(() => {
     if (styleRevision === 0 || !isStyleSynced || !currentBoundsKey) return;
-    if (lastFittedBoundsKeyRef.current === currentBoundsKey) return;
+    const fitToken = `${ownershipEpoch}:${currentBoundsKey}`;
+    if (lastFittedBoundsKeyRef.current === fitToken) return;
     const isInitialFit = lastFittedBoundsKeyRef.current === "";
-    lastFittedBoundsKeyRef.current = currentBoundsKey;
+    lastFittedBoundsKeyRef.current = fitToken;
     fitData(isInitialFit ? 0 : 600);
-  }, [currentBoundsKey, fitData, isStyleSynced, styleRevision]);
+  }, [currentBoundsKey, fitData, isStyleSynced, ownershipEpoch, styleRevision]);
 
   // Sync draft drawing vertices
   useEffect(() => {

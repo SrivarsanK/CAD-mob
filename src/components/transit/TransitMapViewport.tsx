@@ -127,11 +127,11 @@ export default function TransitMapViewport({
     );
   }, [vehicles, selectedVehicleKey, mapRef, styleRevision]);
 
-  // Smooth auto-fitBounds whenever a new feed loads AND the target basemap style is active
+  // Smooth auto-fitBounds whenever a new feed or ownership change loads AND the target basemap style is active
   useEffect(() => {
     const map = mapRef.current;
     if (!map || styleRevision === 0 || !isStyleSynced) return;
-    const fitToken = `${feedKey}:${vehicleBoundsSig}`;
+    const fitToken = `${ownershipEpoch}:${feedKey}:${vehicleBoundsSig}`;
     if (lastFittedFeedRef.current === fitToken) return;
     const isInitial = lastFittedFeedRef.current === "";
     lastFittedFeedRef.current = fitToken;
@@ -147,6 +147,7 @@ export default function TransitMapViewport({
     }
   }, [
     feedKey,
+    ownershipEpoch,
     vehicleBounds,
     vehicleBoundsSig,
     defaultCenter,
