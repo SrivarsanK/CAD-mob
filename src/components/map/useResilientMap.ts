@@ -37,6 +37,7 @@ interface UseResilientMapOptions {
   initialCenter: [number, number];
   initialZoom: number;
   dataBounds: BoundsTuple | null;
+  ownershipEpoch?: number;
   onStyleReady: (map: maplibregl.Map, basemapId: BasemapId) => void;
 }
 
@@ -45,6 +46,7 @@ export function useResilientMap({
   initialCenter,
   initialZoom,
   dataBounds,
+  ownershipEpoch = 0,
   onStyleReady,
 }: UseResilientMapOptions) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -79,6 +81,24 @@ export function useResilientMap({
   const initialCenterRef = useRef(initialCenter);
   const initialZoomRef = useRef(initialZoom);
   const dataBoundsRef = useRef(dataBounds);
+  const lastAppliedOwnershipEpochRef = useRef<number>(ownershipEpoch);
+
+  const snapCameraToPublicTarget = useCallback((map: maplibregl.Map) => {
+    if (dataBoundsRef.current) {
+      map.fitBounds(dataBoundsRef.current, {
+        padding: { top: 68, right: 56, bottom: 56, left: 56 },
+        duration: 0,
+        maxZoom: 15,
+      });
+    } else {
+      map.jumpTo({
+        center: initialCenterRef.current,
+        zoom: initialZoomRef.current,
+        bearing: 0,
+        pitch: 0,
+      });
+    }
+  }, []);
 
   useEffect(() => {
     onStyleReadyRef.current = onStyleReady;
@@ -271,6 +291,16 @@ export function useResilientMap({
     };
   }, [clearWatchdog, startWatchdog, triggerFallback]);
 
+  // Synchronously snap camera whenever dataset/feed ownership changes (even if outgoing style was online)
+  // so no animated transition window can expose the prior private area to a newly selected provider.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (lastAppliedOwnershipEpochRef.current === ownershipEpoch) return;
+    lastAppliedOwnershipEpochRef.current = ownershipEpoch;
+    snapCameraToPublicTarget(map);
+  }, [ownershipEpoch, snapCameraToPublicTarget]);
+
   // Apply style changes when basemapId or fallback provider advances
   useEffect(() => {
     const map = mapRef.current;
@@ -281,25 +311,14 @@ export function useResilientMap({
 
     const wasOffline = activeAppliedBasemapRef.current === "offline";
     const leavingOfflineToOnline = wasOffline && resolved.provider.id !== "offline-grid";
+    const ownershipChanged = lastAppliedOwnershipEpochRef.current !== ownershipEpoch;
 
-    // When moving from private Offline Grid back to an online basemap, synchronously move the
-    // camera to the public target BEFORE requesting online tiles so prior private bounds never
-    // reach external tile servers (even when the new public feed has null/empty bounds).
-    if (leavingOfflineToOnline) {
-      if (dataBoundsRef.current) {
-        map.fitBounds(dataBoundsRef.current, {
-          padding: { top: 68, right: 56, bottom: 56, left: 56 },
-          duration: 0,
-          maxZoom: 15,
-        });
-      } else {
-        map.jumpTo({
-          center: initialCenterRef.current,
-          zoom: initialZoomRef.current,
-          bearing: 0,
-          pitch: 0,
-        });
-      }
+    // Synchronously move the camera to the target view BEFORE requesting online tiles when
+    // leaving Offline Grid or changing feed ownership so prior private bounds never reach
+    // any newly activated external tile provider.
+    if (leavingOfflineToOnline || ownershipChanged) {
+      lastAppliedOwnershipEpochRef.current = ownershipEpoch;
+      snapCameraToPublicTarget(map);
     }
 
     appliedProviderKeyRef.current = nextKey;
@@ -320,11 +339,13 @@ export function useResilientMap({
     return () => window.cancelAnimationFrame(rafId);
   }, [
     clearWatchdog,
+    ownershipEpoch,
     resolved.definition.id,
     resolved.provider.id,
     resolved.provider.primarySourceId,
     resolved.provider.style,
     resolved.resolvedIndex,
+    snapCameraToPublicTarget,
     startWatchdog,
   ]);
 

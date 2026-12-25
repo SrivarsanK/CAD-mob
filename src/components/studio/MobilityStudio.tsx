@@ -89,6 +89,7 @@ export default function MobilityStudio() {
   const [drawSessionId, setDrawSessionId] = useState<number>(0);
   const [basemapId, setBasemapId] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
   const [preferredOnlineBasemap, setPreferredOnlineBasemap] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
+  const [ownershipEpoch, setOwnershipEpoch] = useState<number>(0);
   const [resolvedProvider, setResolvedProvider] = useState<{
     name: string;
     isFallback: boolean;
@@ -227,6 +228,9 @@ export default function MobilityStudio() {
     async (sample: BundledSample) => {
       const gen = ++requestGenRef.current;
       const basemapSeqAtStart = basemapUserChangeSeqRef.current;
+      if (activeSampleId === "local") {
+        setOwnershipEpoch((n) => n + 1);
+      }
       setBusy(true);
       setError(null);
       setReport(null);
@@ -266,7 +270,7 @@ export default function MobilityStudio() {
         setBusy(false);
       }
     },
-    [cancelDraw, config, executeAnalysisRun],
+    [activeSampleId, cancelDraw, config, executeAnalysisRun],
   );
 
   // Initial engine metadata + default Porto sample load (shares requestGenRef to prevent race overwrite)
@@ -813,6 +817,7 @@ export default function MobilityStudio() {
               closureImpact={closureImpact}
               layers={layers}
               basemapId={basemapId}
+              ownershipEpoch={ownershipEpoch}
               onBasemapChange={handleBasemapChange}
               onResolvedProviderChange={handleResolvedProviderChange}
               drawMode={drawMode}

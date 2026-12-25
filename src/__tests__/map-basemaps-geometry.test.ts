@@ -22,7 +22,7 @@ import {
   routeAccentColor,
   splitArcAtAntimeridian,
 } from "@/lib/map/geometry";
-import { OFFLINE_GTFS_RT_SNAPSHOT } from "@/lib/transit/feeds";
+import { isCustomFeedAuthorized, OFFLINE_GTFS_RT_SNAPSHOT } from "@/lib/transit/feeds";
 import type { AnalysisReport } from "@/lib/wasm/types";
 
 describe("Zero-key multi-provider basemap architecture", () => {
@@ -291,5 +291,16 @@ describe("Map geometry, curved OD arcs, bounds, and transit layers", () => {
     expect(bounds![1][0]).toBeLessThan(-71.0);
     expect(bounds![0][1]).toBeGreaterThan(42.3);
     expect(bounds![1][1]).toBeLessThan(42.42);
+  });
+
+  it("scopes custom-feed online tile consent strictly to the exact authorized URL", () => {
+    const feedA = "https://transit.example.com/feed-a.pb";
+    const feedB = "https://transit.example.com/feed-b.pb";
+
+    expect(isCustomFeedAuthorized(null, feedA)).toBe(false);
+    expect(isCustomFeedAuthorized(feedA, "")).toBe(false);
+    expect(isCustomFeedAuthorized(feedA, feedA)).toBe(true);
+    expect(isCustomFeedAuthorized(feedA, `  ${feedA}  `)).toBe(true);
+    expect(isCustomFeedAuthorized(feedA, feedB)).toBe(false);
   });
 });

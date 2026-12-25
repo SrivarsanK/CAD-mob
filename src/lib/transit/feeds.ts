@@ -36,6 +36,14 @@ export const PUBLIC_GTFS_RT_PRESETS: readonly PublicGtfsRtPreset[] = [
   },
 ] as const;
 
+export function isCustomFeedAuthorized(
+  authorizedUrl: string | null,
+  targetUrl: string,
+): boolean {
+  const normalizedTarget = targetUrl.trim();
+  return Boolean(normalizedTarget) && authorizedUrl === normalizedTarget;
+}
+
 /**
  * Explicit offline sample snapshot returned ONLY when an upstream feed cannot be reached.
  * The API marks this with `status: "offline_snapshot"` so the UI never disguises it as live data.

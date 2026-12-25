@@ -24,6 +24,7 @@ interface TransitMapViewportProps {
   vehicles: readonly IndexedTransitVehicle[];
   feedKey: string;
   defaultCenter: [number, number];
+  ownershipEpoch: number;
   basemapId: BasemapId;
   onBasemapChange: (id: BasemapId) => void;
   selectedVehicleKey: string | null;
@@ -74,6 +75,7 @@ export default function TransitMapViewport({
   vehicles,
   feedKey,
   defaultCenter,
+  ownershipEpoch,
   basemapId,
   onBasemapChange,
   selectedVehicleKey,
@@ -112,6 +114,7 @@ export default function TransitMapViewport({
     initialCenter: defaultCenter,
     initialZoom: 11.4,
     dataBounds: vehicleBounds,
+    ownershipEpoch,
     onStyleReady: handleStyleReady,
   });
 

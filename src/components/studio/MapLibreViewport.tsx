@@ -41,6 +41,7 @@ interface MapLibreViewportProps {
   closureImpact: ClosureImpactReport | null;
   layers: LayerVisibility;
   basemapId: BasemapId;
+  ownershipEpoch?: number;
   onBasemapChange: (id: BasemapId) => void;
   onResolvedProviderChange?: (providerName: string, isFallback: boolean) => void;
   drawMode: DrawMode;
@@ -254,6 +255,7 @@ export default function MapLibreViewport({
   closureImpact,
   layers,
   basemapId,
+  ownershipEpoch = 0,
   onBasemapChange,
   onResolvedProviderChange,
   drawMode,
@@ -321,6 +323,7 @@ export default function MapLibreViewport({
     initialCenter: [-8.615, 41.152],
     initialZoom: 12.2,
     dataBounds: reportBounds,
+    ownershipEpoch,
     onStyleReady: handleStyleReady,
   });
 
