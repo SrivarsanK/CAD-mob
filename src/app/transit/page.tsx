@@ -1,7 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Cpu, Radio, RefreshCw, ShieldCheck, Train } from "lucide-react";
+import { AlertTriangle, Cpu, MapPin, Radio, RefreshCw, ShieldCheck, Train } from "lucide-react";
+import TransitMapViewport from "@/components/transit/TransitMapViewport";
+import { type BasemapId, DEFAULT_BASEMAP_ID } from "@/lib/map/basemaps";
+import { routeAccentColor } from "@/lib/map/geometry";
 import { PUBLIC_GTFS_RT_PRESETS } from "@/lib/transit/feeds";
 import type { GtfsRtTripUpdate, GtfsRtVehicle } from "@/lib/wasm/types";
 
@@ -26,11 +29,19 @@ interface TransitApiResponse {
 
 const MAX_DISPLAYED_ROWS = 40;
 
+const PRESET_CENTERS: Record<string, [number, number]> = {
+  "mbta-vehicles": [-71.062, 42.356],
+  "mbta-trips": [-71.062, 42.356],
+  "mta-ace": [-73.988, 40.742],
+};
+
 export default function TransitPage() {
   const [selectedPreset, setSelectedPreset] = useState<string>(PUBLIC_GTFS_RT_PRESETS[0].id);
   const [customUrl, setCustomUrl] = useState<string>("");
   const [result, setResult] = useState<TransitApiResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [basemapId, setBasemapId] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef<number>(0);
@@ -46,6 +57,7 @@ export default function TransitPage() {
       const json = (await res.json()) as TransitApiResponse;
       if (reqId !== requestIdRef.current) return;
       setResult(json);
+      setSelectedVehicleId(null);
       setLoading(false);
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -92,17 +104,22 @@ export default function TransitPage() {
   const handleSelectPreset = (presetId: string) => {
     setCustomUrl("");
     setSelectedPreset(presetId);
+    setSelectedVehicleId(null);
     triggerFeedLoad(`preset=${encodeURIComponent(presetId)}`);
   };
 
   const handleCustomSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!customUrl.trim()) return;
+    setSelectedVehicleId(null);
     triggerFeedLoad(`url=${encodeURIComponent(customUrl.trim())}`);
   };
 
-  const displayedVehicles = result?.data?.vehicles.slice(0, MAX_DISPLAYED_ROWS) ?? [];
+  const allVehicles = result?.data?.vehicles ?? [];
+  const displayedVehicles = allVehicles.slice(0, MAX_DISPLAYED_ROWS);
   const displayedUpdates = result?.data?.tripUpdates.slice(0, MAX_DISPLAYED_ROWS) ?? [];
+  const defaultCenter = PRESET_CENTERS[selectedPreset] ?? [-71.062, 42.356];
+  const feedKey = `${result?.feedUrl ?? selectedPreset}:${result?.fetchedAt ?? ""}`;
 
   return (
     <main className="v2-root min-h-screen pt-24 px-4 sm:px-6 pb-16 max-w-6xl mx-auto space-y-6">
@@ -117,9 +134,8 @@ export default function TransitPage() {
           </h1>
           <p className="text-sm text-claude-text-secondary max-w-2xl">
             Fetches public HTTPS GTFS-Realtime protobuf feeds through a DNS-pinned, SSRF-hardened
-            proxy and decodes binary <code className="font-mono text-white">FeedMessage</code>{" "}
-            frames in safe Rust WebAssembly without{" "}
-            <code className="font-mono text-white">protobufjs</code>.
+            proxy, decodes binary <code className="font-mono text-white">FeedMessage</code> frames
+            in safe Rust WebAssembly, and plots live vehicle telemetry on an interactive map.
           </p>
         </div>
 
@@ -202,6 +218,41 @@ export default function TransitPage() {
         </div>
       )}
 
+      {/* Live Interactive Transit Fleet Map */}
+      <section className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="inline-flex items-center gap-2 font-semibold text-white">
+            <MapPin size={14} className="text-claude-accent" />
+            <span>
+              Live Fleet Map
+              {allVehicles.length > 0
+                ? ` (${allVehicles.length.toLocaleString()} plotted)`
+                : loading
+                  ? " (Decoding protobuf...)"
+                  : ""}
+            </span>
+          </div>
+          <span className="text-[11px] font-mono text-claude-text-muted">
+            Click any vehicle marker or row below to inspect telemetry
+          </span>
+        </div>
+
+        <TransitMapViewport
+          vehicles={allVehicles}
+          feedKey={feedKey}
+          defaultCenter={defaultCenter}
+          basemapId={basemapId}
+          onBasemapChange={setBasemapId}
+          selectedVehicleId={selectedVehicleId}
+          onSelectVehicle={setSelectedVehicleId}
+          emptyNotice={
+            loading
+              ? "Decoding GTFS-Realtime protobuf stream in Rust WASM..."
+              : "This feed contains trip schedule updates without GPS coordinates. Switch to MBTA Vehicle Positions or NYC MTA A/C/E to plot live fleet markers."
+          }
+        />
+      </section>
+
       {result && result.data && (
         <>
           <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -245,22 +296,38 @@ export default function TransitPage() {
                 </p>
               ) : (
                 <div className="max-h-96 overflow-y-auto custom-scrollbar divide-y divide-white/5 text-xs font-mono">
-                  {displayedVehicles.map((v) => (
-                    <div key={v.entity_id} className="py-2 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-white font-semibold truncate">
-                          Route {v.route_id ?? "N/A"} &middot;{" "}
-                          {v.label ?? v.vehicle_id ?? v.entity_id}
+                  {displayedVehicles.map((v) => {
+                    const isSelected = selectedVehicleId === v.entity_id;
+                    return (
+                      <button
+                        key={v.entity_id}
+                        type="button"
+                        onClick={() => setSelectedVehicleId(v.entity_id)}
+                        className={`w-full text-left py-2 px-2 rounded-lg flex items-center justify-between gap-3 transition-colors ${
+                          isSelected ? "bg-claude-accent/20" : "hover:bg-white/[0.04]"
+                        }`}
+                      >
+                        <div className="min-w-0 flex items-center gap-2.5">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: routeAccentColor(v.route_id) }}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-white font-semibold truncate">
+                              Route {v.route_id ?? "N/A"} &middot;{" "}
+                              {v.label ?? v.vehicle_id ?? v.entity_id}
+                            </div>
+                            <div className="text-[11px] text-claude-text-muted">
+                              {v.latitude.toFixed(4)}, {v.longitude.toFixed(4)}
+                            </div>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-claude-text-muted">
-                          {v.latitude.toFixed(4)}, {v.longitude.toFixed(4)}
+                        <div className="text-right text-[11px] text-cyan-300 shrink-0">
+                          {v.speed_mps != null ? `${(v.speed_mps * 3.6).toFixed(1)} km/h` : "N/A"}
                         </div>
-                      </div>
-                      <div className="text-right text-[11px] text-cyan-300 shrink-0">
-                        {v.speed_mps != null ? `${(v.speed_mps * 3.6).toFixed(1)} km/h` : "N/A"}
-                      </div>
-                    </div>
-                  ))}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>

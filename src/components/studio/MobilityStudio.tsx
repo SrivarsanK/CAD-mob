@@ -7,9 +7,7 @@ import {
   Box,
   Cpu,
   Download,
-  EyeOff,
   Flame,
-  Globe,
   Layers,
   MapPin,
   Pentagon,
@@ -20,6 +18,11 @@ import {
   Upload,
 } from "lucide-react";
 import { BUNDLED_SAMPLES, type BundledSample, formatDatasetLabel } from "@/lib/datasets/catalog";
+import {
+  type BasemapId,
+  DEFAULT_BASEMAP_ID,
+  getBasemapDefinition,
+} from "@/lib/map/basemaps";
 import {
   analyzeTrajectoriesWasm,
   getEngineInfo,
@@ -36,7 +39,6 @@ import {
 } from "@/lib/wasm/types";
 import HistogramChart from "./HistogramChart";
 import MapLibreViewport, {
-  type BasemapMode,
   type DrawMode,
   type LayerVisibility,
 } from "./MapLibreViewport";
@@ -85,7 +87,11 @@ export default function MobilityStudio() {
   const [activeTab, setActiveTab] = useState<InspectorTab>("overview");
   const [drawMode, setDrawMode] = useState<DrawMode>("idle");
   const [drawSessionId, setDrawSessionId] = useState<number>(0);
-  const [basemapMode, setBasemapMode] = useState<BasemapMode>("carto");
+  const [basemapId, setBasemapId] = useState<BasemapId>(DEFAULT_BASEMAP_ID);
+  const [resolvedProvider, setResolvedProvider] = useState<{
+    name: string;
+    isFallback: boolean;
+  }>({ name: getBasemapDefinition(DEFAULT_BASEMAP_ID).providers[0].name, isFallback: false });
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [layers, setLayers] = useState<LayerVisibility>({
     trips: true,
@@ -108,6 +114,12 @@ export default function MobilityStudio() {
     setDrawMode((prev) => (prev === nextMode ? "idle" : nextMode));
   };
 
+  const handleResolvedProviderChange = useCallback((name: string, isFallback: boolean) => {
+    setResolvedProvider((prev) =>
+      prev.name === name && prev.isFallback === isFallback ? prev : { name, isFallback },
+    );
+  }, []);
+
   const executeAnalysisRun = useCallback(
     async (params: {
       gen: number;
@@ -117,9 +129,8 @@ export default function MobilityStudio() {
       fmt: DatasetFormat;
       cfg: AnalysisConfig;
       closureZone: ClosureZone | null;
-      nextBasemap?: BasemapMode;
     }) => {
-      const { gen, sampleId, label, payload, fmt, cfg, closureZone, nextBasemap } = params;
+      const { gen, sampleId, label, payload, fmt, cfg, closureZone } = params;
       if (!payload.trim()) {
         if (gen !== requestGenRef.current) return;
         setReport(null);
@@ -154,7 +165,6 @@ export default function MobilityStudio() {
         setRawInput(payload);
         setInputFormat(fmt);
         setConfig(cfg);
-        if (nextBasemap) setBasemapMode(nextBasemap);
         setReport(res.data);
         setComputeMs(res.elapsedMs);
         setActiveClosureZone(closureZone);
@@ -212,7 +222,6 @@ export default function MobilityStudio() {
           fmt: sample.format,
           cfg: nextConfig,
           closureZone: null,
-          nextBasemap: "carto",
         });
       } catch (err) {
         if (gen !== requestGenRef.current) return;
@@ -255,7 +264,6 @@ export default function MobilityStudio() {
           fmt: initialSample.format,
           cfg: initialConfig,
           closureZone: null,
-          nextBasemap: "carto",
         });
       } catch (err) {
         if (unmounted || gen !== requestGenRef.current) return;
@@ -294,7 +302,8 @@ export default function MobilityStudio() {
         return;
       }
 
-      // Default private local files to offline blank dark canvas so viewport bounds do not leak to CARTO tiles.
+      // Keep the user's active basemap so uploaded trajectories immediately render on real streets;
+      // Offline Grid remains one click away in the in-map switcher for strict tile-free privacy.
       await executeAnalysisRun({
         gen,
         sampleId: "local",
@@ -303,7 +312,6 @@ export default function MobilityStudio() {
         fmt: "auto",
         cfg: config,
         closureZone: null,
-        nextBasemap: "offline",
       });
     } catch (err) {
       if (gen !== requestGenRef.current) return;
@@ -498,7 +506,7 @@ export default function MobilityStudio() {
               Drop GeoJSON, Porto CSV, T-Drive CSV, or GTFS File
             </div>
             <div className="text-xs text-claude-text-secondary font-mono">
-              Parsed 100% locally in Rust WebAssembly (private offline map mode by default)
+              Parsed 100% locally in Rust WebAssembly (switch to Offline Grid anytime for zero tile calls)
             </div>
           </div>
         </div>
@@ -671,7 +679,7 @@ export default function MobilityStudio() {
                 [
                   ["trips", "Trips"],
                   ["hotspots", "H3 Hex"],
-                  ["corridors", "Corridors"],
+                  ["corridors", "OD Arcs"],
                   ["stays", "Stays"],
                   ["detours", "Detours"],
                 ] as const
@@ -689,20 +697,6 @@ export default function MobilityStudio() {
                   {label}
                 </button>
               ))}
-
-              <button
-                type="button"
-                onClick={() => setBasemapMode((m) => (m === "carto" ? "offline" : "carto"))}
-                title="Toggle external CARTO raster tiles off for strict location privacy"
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
-                  basemapMode === "offline"
-                    ? "bg-emerald-500/15 text-emerald-200 border-emerald-500/35"
-                    : "bg-white/5 text-slate-300 border-white/10 hover:text-white"
-                }`}
-              >
-                {basemapMode === "offline" ? <EyeOff size={12} /> : <Globe size={12} />}
-                {basemapMode === "offline" ? "Private Canvas" : "CARTO Tiles"}
-              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -756,12 +750,14 @@ export default function MobilityStudio() {
             </div>
           </div>
 
-          <div className="flex-1 min-h-[540px]">
+          <div className="flex-1 min-h-[480px]">
             <MapLibreViewport
               report={report}
               closureImpact={closureImpact}
               layers={layers}
-              basemapMode={basemapMode}
+              basemapId={basemapId}
+              onBasemapChange={setBasemapId}
+              onResolvedProviderChange={handleResolvedProviderChange}
               drawMode={drawMode}
               drawSessionId={drawSessionId}
               onCompleteClosure={(zone) => void applyClosure(zone)}
@@ -1173,11 +1169,9 @@ export default function MobilityStudio() {
             : "Local browser dataset (zero server upload)"}
         </span>
         <span>
-          Basemap:{" "}
-          {basemapMode === "carto"
-            ? "CartoDB Dark Matter (OSM)"
-            : "Offline Private Canvas (0 external tile calls)"}{" "}
-          &middot; Compute: Rust cad-mob-core WASM
+          Basemap: {resolvedProvider.name}
+          {resolvedProvider.isFallback ? " (Auto-Fallback)" : ""} &middot; Compute: Rust
+          cad-mob-core WASM
         </span>
       </footer>
     </main>
